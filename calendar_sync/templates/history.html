@@ -19,9 +19,9 @@ ul{margin:8px 0;padding-left:22px}.time{white-space:nowrap}.nav{justify-content:
 </style>
 </head>
 <body>
-<header><h1>Run history</h1><a href="{{ url_for('calendar_sync.home') }}">Back to sync pairs</a></header>
+<header><h1>Run history</h1><a href="{{ url_for('calendar_sync.home') }}">Back to calendar sync</a></header>
 <main>
-<h2>{{ names[0] }} ↔ {{ names[1] }}</h2>
+<h2>{{ names|join(' ↔ ') }}</h2>
 <p class="muted">Latest {{ limit }} manual and automatic apply attempts. Read-only previews aren’t logged.</p>
 {% set states={'running':'Running','completed':'Completed','partial':'Stopped after attempted writes','failed':'Failed','interrupted':'Interrupted'} %}
 {% set kinds={'create':'Copy','update':'Update','mask':'Make Busy-only','record':'Record link','held':'Held','skipped':'Skipped'} %}
@@ -41,7 +41,7 @@ ul{margin:8px 0;padding-left:22px}.time{white-space:nowrap}.nav{justify-content:
  <div class="scroller"><table>
  <thead><tr><th>Action</th><th>Event title</th><th>Outcome</th></tr></thead>
  <tbody>{% for e in run.entries %}
- <tr><td>{{ kinds.get(e.kind,e.kind) }}{% if e.side %}<br><small>{{ 'First → second' if e.side=='a' else 'Second → first' }}</small>{% endif %}</td>
+ <tr><td>{{ kinds.get(e.kind,e.kind) }}{% if e.side %}<br><small>{{ {'a':'First','b':'Second','c':'Third'}[e.side] }}{% if e.side != e.dest_side %} → {{ {'a':'first','b':'second','c':'third'}[e.dest_side|default('b' if e.side=='a' else 'a',true)] }}{% endif %}</small>{% endif %}</td>
  <td>{{ e.title or '—' }}</td>
  <td>{% if e.reason %}{{ e.reason }}{% elif loop.index<=run.applied_show %}Completed{% elif run.state=='running' %}Pending{% else %}Not confirmed{% endif %}</td></tr>
  {% endfor %}</tbody></table></div>

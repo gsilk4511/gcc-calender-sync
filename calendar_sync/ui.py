@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from flask import (Blueprint, abort, current_app, flash, redirect, render_template,
                    request, session, url_for)
-from . import core, connections, microsoft, history
+from . import core, connections, microsoft, history, groups
 from .providers import SyncError
 
 bp=Blueprint('calendar_sync',__name__,url_prefix='/sync',template_folder='templates')
@@ -180,12 +180,15 @@ def home():
         config={}; flash(str(e))
     with core.db() as c:
         pairs=[dict(row) for row in c.execute('select * from pairs order by id')]
+    used={p[side] for p in pairs for side in 'abc' if p[side]}
+    free={k:v for k,v in config.items() if k not in used}
     for p in pairs:
+        p['names']={side:config.get(p[side],{}).get('label',p[side]) for side in 'abc' if p[side]}
         p['job']=load_job(p['id'])
         job=p['job']
         p['fresh']=(job.get('mode')=='preview' and job.get('value')
                     and time.monotonic()-job.get('finished',0)<LAST_PREVIEW)
-    return render_template('sync.html',pairs=pairs,calendars=config,modes=core.MODES,copy_modes=core.COPY_MODES,
+    return render_template('sync.html',pairs=pairs,calendars=free,modes=core.MODES,copy_modes=core.COPY_MODES,group_mode=groups.MODE_LABEL,
                            internal=current_app.config['SYNC_UI_ACCESS']=='internal')
 
 def permit_credentials():
@@ -333,8 +336,10 @@ def microsoft_disconnect(account):
 @bp.post('/pairs')
 def add():
     try:
-        core.create_pair(request.form.get('a',''),request.form.get('b',''),core.configuration(),request.form)
-        flash('Pair created. Preview it before writing to either calendar.')
+        core.create_pair(request.form.get('a',''),request.form.get('b',''),core.configuration(),request.form,
+                         third=request.form.get('c',''))
+        flash('Three-calendar group created. Preview it before writing.' if request.form.get('c')
+              else 'Pair created. Preview it before writing to either calendar.')
     except SyncError as e:
         flash(str(e))
     return redirect(url_for('calendar_sync.home'))
@@ -352,9 +357,9 @@ def run_history(p):
         config=core.configuration()
     except SyncError:
         config={}
-    names=[config.get(pair[k],{}).get('label',pair[k]) for k in ('a','b')]
+    names=[config.get(pair[k],{}).get('label',pair[k]) for k in 'abc' if pair[k]]
     return render_template('history.html',pair=pair,names=names,runs=runs,page=page,has_more=has_more,
-                           modes=core.MODES,limit=history.LIMIT)
+                           modes={**core.MODES,'group':groups.MODE_LABEL},limit=history.LIMIT)
 
 @bp.post('/pairs/<int:p>/settings')
 def pair_settings(p):
@@ -364,9 +369,21 @@ def pair_settings(p):
             with LOCK:
                 if not JOBS.get(p,{}).get('running'):
                     JOBS.pop(p,None)
-            flash('Pair settings saved. Automatic sync is paused until you review and apply a new preview.')
+            flash('Sync settings saved. Automatic sync is paused until you review and apply a new preview.')
         else:
-            flash('Pair settings are unchanged.')
+            flash('Sync settings are unchanged.')
+    except SyncError as e:
+        flash(str(e))
+    return redirect(url_for('calendar_sync.home'))
+
+@bp.post('/pairs/<int:p>/expand')
+def expand(p):
+    try:
+        groups.expand(p,request.form.get('c',''),request.form)
+        with LOCK:
+            if not JOBS.get(p,{}).get('running'):
+                JOBS.pop(p,None)
+        flash('Third calendar added. Existing links and history were kept. Review a new preview before syncing.')
     except SyncError as e:
         flash(str(e))
     return redirect(url_for('calendar_sync.home'))
@@ -387,12 +404,12 @@ def pair_action(p,action):
                 raise SyncError('Run a fresh preview and review it before applying.')
             enqueue(p,'apply',expected)
         else:
-            if action=='enable' and (not pair['armed'] or request.form.get('confirm')!='yes'):
-                raise SyncError('Complete a manual sync and confirm before enabling automatic writes.')
             with core.exclusive(),core.db() as c:
+                if action=='enable' and (not core.get_pair(c,p)['armed'] or request.form.get('confirm')!='yes'):
+                    raise SyncError('Complete a manual sync and confirm before enabling automatic writes.')
                 c.execute('update pairs set auto=? where id=?',(action=='enable',p))
-            flash('Automatic sync enabled for this pair. The worker must also be running.' if action=='enable'
-                  else 'Automatic sync is paused for this pair.')
+            flash('Automatic sync enabled. The worker must also be running.' if action=='enable'
+                  else 'Automatic sync is paused.')
     except SyncError as e:
         flash(str(e))
     return redirect(url_for('calendar_sync.home'))

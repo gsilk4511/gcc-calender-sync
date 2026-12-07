@@ -37,7 +37,9 @@ MODES={'both':'Two-way: first ↔ second','a_to_b':'One-way: first → second','
 COPY_MODES={'details':'Title and location','busy':'Busy-only'}
 RULE_COLUMNS={
     'pairs':{'sync_mode':"text not null default 'both'",'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",
-             'a_copy_policy':"text not null default 'details'",'b_copy_policy':"text not null default 'details'"},
+             'a_copy_policy':"text not null default 'details'",'b_copy_policy':"text not null default 'details'",
+             'c':"text not null default ''",'c_identity':"text not null default ''",
+             'c_copy_policy':"text not null default 'details'"},
     'links':{'decorated_side':"text not null default ''",'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",
              'copy_side':"text not null default ''",'busy_only':'integer not null default 0'},
     'pending':{'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",'busy_only':'integer not null default 0'},
@@ -74,7 +76,11 @@ def pair_rules(pair):
 def configure_pair(p,form):
     rule=rules_from_form(form)
     with exclusive(),db() as c:
-        if pair_rules(get_pair(c,p))==rule:
+        row=get_pair(c,p)
+        if row['c']:
+            from . import groups
+            return groups.configure(c,row,rule,form)
+        if pair_rules(row)==rule:
             return False
         c.execute("update pairs set sync_mode=?,title_prefix=?,title_suffix=?,a_copy_policy=?,b_copy_policy=?,auto=0,armed=0,status=? where id=?",
                   (*rule,'Rules changed. Automatic sync is paused; run a fresh preview.',p))
@@ -162,7 +168,7 @@ def provider_for(key,public):
     return PROVIDERS[profile['kind']]({**profile,'_credentials':secrets})
 
 def in_pair(c,key):
-    return bool(c.execute('select 1 from pairs where a=? or b=?',(key,key)).fetchone())
+    return bool(c.execute('select 1 from pairs where a=? or b=? or c=?',(key,key,key)).fetchone())
 
 def has_secrets(c):
     return c.execute('select 1 from connections where length(sealed)>0 union all select 1 from microsoft_accounts limit 1').fetchone() is not None
@@ -221,7 +227,8 @@ def db():
     c=sqlite3.connect(path,timeout=10)
     c.row_factory=sqlite3.Row
     try:
-        c.executescript(SCHEMA+history.SCHEMA)
+        from . import groups
+        c.executescript(SCHEMA+history.SCHEMA+groups.SCHEMA)
         migrate_rules(c)
         with c:
             yield c
@@ -241,18 +248,27 @@ def exclusive():
     finally:
         os.close(fd)
 
-def create_pair(a,b,config,form=None):
-    rule=rules_from_form(form or {})
-    if a not in config or b not in config or a==b:
-        raise SyncError('Select two different configured calendars.')
-    aa,bb=identity(config[a]),identity(config[b])
-    if aa==bb:
-        raise SyncError('The two selections refer to the same calendar.')
+def assert_free(c,names,ids):
+    for row in c.execute('select * from pairs'):
+        for side in 'abc':
+            if row[side] and (row[side] in names or row[side+'_identity'] in ids):
+                raise SyncError('A calendar may belong to only one pair or group to prevent sync loops.')
+
+def create_pair(a,b,config,form=None,*,third=''):
+    form=form or {}
+    rule=rules_from_form(form)
+    names=[a,b]+([third] if third else [])
+    if len(set(names))!=len(names) or any(n not in config for n in names):
+        raise SyncError('Select different configured calendars for each slot.')
+    ids=[identity(config[n]) for n in names]
+    if len(set(ids))!=len(ids):
+        raise SyncError('Selections refer to the same calendar.')
+    from . import groups
+    policy=groups.validate_rules(rule,form) if third else 'details'
     with exclusive(),db() as c:
-        if c.execute('select 1 from pairs where a in (?,?) or b in (?,?) or a_identity in (?,?) or b_identity in (?,?)',
-                     (a,b,a,b,aa,bb,aa,bb)).fetchone():
-            raise SyncError('A calendar may belong to only one pair to prevent sync loops.')
-        return c.execute('insert into pairs(a,b,a_identity,b_identity,sync_mode,title_prefix,title_suffix,a_copy_policy,b_copy_policy) values(?,?,?,?,?,?,?,?,?)',(a,b,aa,bb,*rule)).lastrowid
+        assert_free(c,names,ids)
+        return c.execute('insert into pairs(a,b,a_identity,b_identity,sync_mode,title_prefix,title_suffix,a_copy_policy,b_copy_policy,c,c_identity,c_copy_policy) '
+                         'values(?,?,?,?,?,?,?,?,?,?,?,?)',(a,b,*ids[:2],*rule,third,ids[2] if third else '',policy)).lastrowid
 
 def get_pair(c,p):
     x=c.execute('select * from pairs where id=?',(p,)).fetchone()
@@ -261,10 +277,10 @@ def get_pair(c,p):
     return x
 
 def clients(pair,config):
-    a,b=pair['a'],pair['b']
-    if a not in config or b not in config or identity(config[a])!=pair['a_identity'] or identity(config[b])!=pair['b_identity']:
+    members={s:pair[s] for s in 'abc' if pair[s]}
+    if any(n not in config or identity(config[n])!=pair[s+'_identity'] for s,n in members.items()):
         raise SyncError('A connection now points to a different calendar. No sync performed.')
-    return {k:provider_for(name,config[name]) for k,name in (('a',a),('b',b))}
+    return {s:provider_for(n,config[n]) for s,n in members.items()}
 
 def range_now():
     now=datetime.now(UTC).replace(hour=0,minute=0,second=0,microsecond=0)
@@ -525,6 +541,9 @@ def run(pair_id,*,apply=False,expected=None,auto=False):
         pair=get_pair(c,pair_id)
         if auto and not pair['auto']:
             return None
+        if pair['c']:
+            from . import groups
+            return groups.run(c,pair,apply=apply,expected=expected,auto=auto)
         run_id=history.begin(c,pair_id,pair['sync_mode'],auto) if apply else None
         try:
             remote=clients(pair,configuration())

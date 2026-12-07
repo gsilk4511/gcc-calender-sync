@@ -38,7 +38,7 @@ def clean_title(title):
 def planned(c,id,ops,held,exclusions,skipped,skipped_examples):
     reasons=Counter('Held: '+x['reason'] for x in held)
     reasons.update({'Skipped: '+k:v for k,v in (exclusions+skipped).items()})
-    items=[{'kind':o.kind,'side':o.side,'title':clean_title(o.payload['title'])} for o in ops[:100]]
+    items=[{'kind':o.kind,'side':o.side,'dest_side':getattr(o,'dest_side',None),'title':clean_title(o.payload['title'])} for o in ops[:100]]
     items.extend({'kind':'held','title':clean_title(x['history_title']),'reason':x['reason']} for x in held[:35])
     items.extend({'kind':'skipped','title':clean_title(title),'reason':reason}
                  for reason,title in skipped_examples[:35])
@@ -64,7 +64,7 @@ def failure(e):
         choices=[
             ('plan changed','The preview became stale. Review a fresh preview.'),
             ('write limit','The write limit was reached. Shorten the sync window and preview again.'),
-            ('did not confirm','The destination did not confirm the expected write. Review both calendars.'),
+            ('did not confirm','The destination did not confirm the expected write. Review the calendars.'),
             ('changed since','An appointment changed during the run. Review it and preview again.'),
             ('expired or was revoked','A provider sign-in expired or was revoked. Reconnect the account.'),
             ('timed out','A provider timed out or could not be reached. Preview before retrying.'),

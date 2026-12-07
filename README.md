@@ -1,6 +1,6 @@
 # GCC Syncro Outlook → Homarr weekly calendar
 
-**New, optional:** See [Two-way calendar sync](TWO-WAY-SYNC.md) to pair writable Outlook, Google or CalDAV calendars through the private dashboard. The feed below is still read-only and unchanged.
+**New, optional:** See [Two-way calendar sync](TWO-WAY-SYNC.md) to link two or three writable Outlook, Google or CalDAV calendars through the private dashboard. The feed below is still read-only and unchanged.
 
 The legacy feed is a read-only, Monday–Friday Outlook calendar widget. Uses one small Docker container on Unraid and Microsoft's app-only Graph API. The container renews tokens, reads **only** the calendar called `Syncro` from the **calendar owner's** mailbox, and returns five Monday–Friday week groups. The Homarr widget shows those five weeks via its Week selector. No incoming internet ports are needed.
 
