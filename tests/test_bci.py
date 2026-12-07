@@ -103,6 +103,44 @@ class TestBCI(unittest.TestCase):
         preview=core.run(self.p,**kwargs)
         return core.run(self.p,apply=True,expected=preview['fingerprint'],**kwargs)
 
+    def seed_recurring_duplicates(self, calendar, marker):
+        for i in range(2):
+            key=f'recurrence-{i}'
+            calendar.events[key]=Event(key,None,'1',marker,skip_reason='Recurring event')
+
+    def test_ignores_unlinked_recurring_markers_in_dispatch_and_visibility(self):
+        self.seed_recurring_duplicates(self.dispatch,'legacy-series')
+        self.seed_recurring_duplicates(self.busy,'other-series')
+        self.dispatch.set('new',appointment('One-off appointment'))
+        preview=core.run(self.p)
+        self.assertEqual(preview['writes'],1)
+        self.assertEqual(preview['excluded'],2)
+        self.assertEqual(self.sync()['applied'],1)
+        self.assertEqual(self.bci.created,1)
+        self.assertIsNone(self.dispatch.events['recurrence-0'].value)
+        self.assertIsNone(self.busy.events['recurrence-1'].value)
+
+    def test_duplicate_marker_with_one_off_still_blocks(self):
+        self.seed_recurring_duplicates(self.dispatch,'shared')
+        self.dispatch.set('eligible',appointment('One-off appointment'),marker='shared')
+        with self.assertRaisesRegex(SyncError,'Duplicate sync markers'):
+            core.run(self.p)
+        self.assertEqual(self.bci.created,0)
+
+    def test_recurring_duplicates_still_block_when_linked_or_pending(self):
+        self.seed_recurring_duplicates(self.dispatch,'tracked')
+        with core.db() as db:
+            db.execute("insert into bci_links(pair,origin,original,a_id) values(?, 'c', 'visit', 'recurrence-0')",
+                       (self.p,))
+        with self.assertRaisesRegex(SyncError,'Duplicate sync markers'):
+            core.run(self.p)
+        with core.db() as db:
+            db.execute('delete from bci_links where pair=?',(self.p,))
+            db.execute("insert into bci_pending values(?, 'c', 'visit', 'a', 'tracked', 'intent')",(self.p,))
+        with self.assertRaisesRegex(SyncError,'Duplicate sync markers'):
+            core.run(self.p)
+        self.assertEqual(self.bci.created,0)
+
     def test_dispatch_and_bci_origins_get_different_labels_without_busy_leaks(self):
         core.configure_pair(self.p,{'a_title_prefix':'[Outlook] ','a_title_suffix':' (O)',
                                     'c_title_prefix':'[BCI] ','c_title_suffix':' (C)'})

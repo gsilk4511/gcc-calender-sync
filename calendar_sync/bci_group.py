@@ -90,12 +90,23 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
     pending={(r['origin'],r['original'],r['dest']):r for r in db.execute('select * from bci_pending where pair=?',(p,))}
     recognized={s:{x[s+'_id'] for x in dbrows.values() if x[s+'_id']} for s in SIDES}
     markers={s:{} for s in SIDES}
+    awaiting={(r['dest'],r['marker']) for r in pending.values()}
     for s,events in scans.items():
+        by_marker=defaultdict(list)
         for e in events.values():
             if e.marker:
-                if e.marker in markers[s]:
-                    raise SyncError('Duplicate sync markers found. No changes made.')
-                markers[s][e.marker]=e
+                by_marker[e.marker].append(e)
+        for marker, marked in by_marker.items():
+            # Outlook can return a series' marker on multiple occurrences.
+            # Ignore only excluded recurring events unrelated to our links
+            # or to a pending write; never guess at an eligible copy.
+            if (s,marker) not in awaiting and all(
+                    e.value is None and e.skip_reason=='Recurring event' and e.id not in recognized[s]
+                    for e in marked):
+                continue
+            if len(marked)>1:
+                raise SyncError('Duplicate sync markers found. No changes made.')
+            markers[s][marker]=marked[0]
     for k,r in pending.items():
         e=markers[k[2]].get(r['marker'])
         if e:
