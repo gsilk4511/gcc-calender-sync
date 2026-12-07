@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
+from typing import NamedTuple
 from uuid import uuid4
 
 from .providers import PROVIDERS, SyncError, require_same
@@ -30,6 +31,48 @@ create table if not exists pending(
  primary key(pair,side,source));
 """
 KEY=re.compile(r'[a-z][a-z0-9_-]{0,39}\Z')
+
+MODES={'both':'Two-way: first ↔ second','a_to_b':'One-way: first → second','b_to_a':'One-way: second → first'}
+RULE_COLUMNS={
+    'pairs':{'sync_mode':"text not null default 'both'",'title_prefix':"text not null default ''",'title_suffix':"text not null default ''"},
+    'links':{'decorated_side':"text not null default ''",'title_prefix':"text not null default ''",'title_suffix':"text not null default ''"},
+    'pending':{'title_prefix':"text not null default ''",'title_suffix':"text not null default ''"},
+}
+
+def migrate_rules(c):
+    def existing(t):
+        return {x['name'] for x in c.execute(f'pragma table_info({t})')}
+    if not any(set(fields)-existing(t) for t,fields in RULE_COLUMNS.items()):
+        return
+    c.execute('begin immediate')
+    with c:
+        for t,fields in RULE_COLUMNS.items():
+            present=existing(t)
+            for name,definition in fields.items():
+                if name not in present:
+                    c.execute(f'alter table {t} add column {name} {definition}')
+
+def rules_from_form(form):
+    mode=form.get('sync_mode','both')
+    if mode not in MODES:
+        raise SyncError('Choose a sync direction.')
+    p,s=(form.get(k,'') for k in ('title_prefix','title_suffix'))
+    if any(len(x)>60 or connections.CONTROL.search(x) for x in (p,s)):
+        raise SyncError('Each title prefix or suffix must be at most 60 characters, without line breaks.')
+    return (mode,p.lstrip() if p.strip() else '',s.rstrip() if s.strip() else '')
+
+def pair_rules(pair):
+    return (pair['sync_mode'],pair['title_prefix'],pair['title_suffix'])
+
+def configure_pair(p,form):
+    rule=rules_from_form(form)
+    with exclusive(),db() as c:
+        if pair_rules(get_pair(c,p))==rule:
+            return False
+        c.execute("update pairs set sync_mode=?,title_prefix=?,title_suffix=?,auto=0,armed=0,status=? where id=?",
+                  (*rule,'Rules changed. Automatic sync is paused; run a fresh preview.',p))
+        return True
+
 
 def serialize(x):
     return json.dumps(x,sort_keys=True,separators=(',',':'),ensure_ascii=False)
@@ -172,6 +215,7 @@ def db():
     c.row_factory=sqlite3.Row
     try:
         c.executescript(SCHEMA)
+        migrate_rules(c)
         with c:
             yield c
     finally:
@@ -190,7 +234,8 @@ def exclusive():
     finally:
         os.close(fd)
 
-def create_pair(a,b,config):
+def create_pair(a,b,config,form=None):
+    rule=rules_from_form(form or {})
     if a not in config or b not in config or a==b:
         raise SyncError('Select two different configured calendars.')
     aa,bb=identity(config[a]),identity(config[b])
@@ -200,7 +245,7 @@ def create_pair(a,b,config):
         if c.execute('select 1 from pairs where a in (?,?) or b in (?,?) or a_identity in (?,?) or b_identity in (?,?)',
                      (a,b,a,b,aa,bb,aa,bb)).fetchone():
             raise SyncError('A calendar may belong to only one pair to prevent sync loops.')
-        return c.execute('insert into pairs(a,b,a_identity,b_identity) values(?,?,?,?)',(a,b,aa,bb)).lastrowid
+        return c.execute('insert into pairs(a,b,a_identity,b_identity,sync_mode,title_prefix,title_suffix) values(?,?,?,?,?,?,?)',(a,b,aa,bb,*rule)).lastrowid
 
 def get_pair(c,p):
     x=c.execute('select * from pairs where id=?',(p,)).fetchone()
@@ -227,18 +272,46 @@ def valid(event):
 def sig(event):
     return digest(event.value)
 
+def coarse_value(value):
+    return digest({**value,'title':value['title'].casefold(),'location':''})
+
 def coarse(event):
-    return digest({**event.value,'title':event.value['title'].casefold(),'location':''})
+    return coarse_value(event.value)
 
 def other(side):
     return 'b' if side=='a' else 'a'
 
+def decorate(value,pre,post):
+    return {**value,'title':(pre+value['title']+post).strip()}
+
+def undecorate(value,pre,post):
+    title=value['title']
+    if not pre and not post:
+        return value
+    if title==(pre+post).strip():
+        return {**value,'title':''}
+    if not title.startswith(pre) or not title.endswith(post) or len(title)<len(pre)+len(post):
+        return None
+    stripped=title[len(pre):len(title)-len(post) if post else len(title)].strip()
+    return {**value,'title':stripped}
+
+class Operation(NamedTuple):
+    kind: str
+    side: str
+    source: object
+    target: object
+    marker: str | None
+    payload: dict
+    stamp: tuple = ('','','')  # decorated side, initial prefix, initial suffix
+
 def plan(c,p,remote,*,allow_new_links=True):
+    rule=pair_rules(get_pair(c,p))
+    direction,pre,post=rule
+    enabled={'a','b'} if direction=='both' else {'a'} if direction=='a_to_b' else {'b'}
     start,end=range_now()
     snapshots={side:api.snapshot(start,end) for side,api in remote.items()}
     links=list(c.execute('select * from links where pair=? order by a',(p,)))
-    pend={(i['side'],i['source']):i['marker'] for i in c.execute(
-        'select * from pending where pair=?',(p,))}
+    pend={(i['side'],i['source']):i for i in c.execute('select * from pending where pair=?',(p,))}
     markers={side:{} for side in 'ab'}
     for side,events in snapshots.items():
         for e in events.values():
@@ -263,30 +336,41 @@ def plan(c,p,remote,*,allow_new_links=True):
         changed_a,changed_b=sig(a)!=item['a_sig'],sig(b)!=item['b_sig']
         if not changed_a and not changed_b:
             continue
-        if a.value==b.value:
-            ops.append(('record','a',a,b,None))
+        stamp=(item['decorated_side'],item['title_prefix'],item['title_suffix'])
+        va=undecorate(a.value,*stamp[1:]) if stamp[0]=='a' else a.value
+        vb=undecorate(b.value,*stamp[1:]) if stamp[0]=='b' else b.value
+        if va is None or vb is None:
+            hold('The text added to the copied title was removed. Restore it before syncing edits to this event.',a if va is None else b)
+        elif va==vb:
+            ops.append(Operation('record','a',a,b,None,b.value,stamp))
         elif changed_a and changed_b:
             hold('Both calendars changed this appointment. Edit one side to match the other, then preview again.',a)
-        elif changed_a:
-            ops.append(('update','a',a,b,None))
         else:
-            ops.append(('update','b',b,a,None))
+            src,dest,v,side=(a,b,va,'a') if changed_a else (b,a,vb,'b')
+            if side not in enabled:
+                hold('The destination copy was edited. One-way sync will not send that edit back.',src)
+                continue
+            payload=decorate(v,*stamp[1:]) if stamp[0]==other(side) else v
+            ops.append(Operation('update',side,src,dest,None,payload,stamp))
 
-    for (s,key),marker in pend.items():
+    for (s,key),journal in pend.items():
         dest=other(s)
+        marker=journal['marker']
+        oldpre,oldpost=journal['title_prefix'],journal['title_suffix']
         copy=markers[dest].get(marker)
         if copy:
             recovered[dest].add(copy.id)
             recovered[s].add(key)
             src=snapshots[s].get(key)
-            if valid(src) and valid(copy) and src.value==copy.value and copy.id not in known[dest]:
-                ops.append(('record',s,src,copy,marker))
+            if (valid(src) and valid(copy) and decorate(src.value,oldpre,oldpost)==copy.value
+                    and copy.id not in known[dest] and key not in known[s]):
+                ops.append(Operation('record',s,src,copy,marker,copy.value,(dest if oldpre or oldpost else '',oldpre,oldpost)))
                 known[s].add(key);known[dest].add(copy.id)
             else:
                 hold('A previously started copy needs review before retrying.',src)
 
-    # Manually reviewed initial links can adopt exact, unambiguous twins without
-    # rewriting either event. Unattended runs never adopt previously unrelated twins.
+    # Exact, unambiguous matches may be linked during a manual run. Linking
+    # never renames an existing event or adds a decoration.
     if allow_new_links:
         candidates={'a':{},'b':{}}
         for side in 'ab':
@@ -303,48 +387,55 @@ def plan(c,p,remote,*,allow_new_links=True):
                     or a.id in recovered['a'] or b.id in recovered['b']
                     or ('a',a.id) in pend or ('b',b.id) in pend):
                 continue
-            ops.append(('record','a',a,b,None))
+            ops.append(Operation('record','a',a,b,None,b.value))
             known['a'].add(a.id);known['b'].add(b.id)
 
-    for s in 'ab':
-        dest=other(s)
+    for side in sorted(enabled):
+        dest=other(side)
         lookalikes={coarse(e) for e in snapshots[dest].values() if valid(e)}
-        for e in sorted(snapshots[s].values(),key=lambda x:x.id):
-            if not valid(e) or e.id in known[s] or e.id in recovered[s]:
+        for e in sorted(snapshots[side].values(),key=lambda x:x.id):
+            if not valid(e) or e.id in known[side] or e.id in recovered[side]:
                 continue
             if e.marker:
                 hold('Existing bridge copy has no matching link in this database. Review manually.',e)
                 continue
-            if coarse(e) in lookalikes:
+            j=pend.get((side,e.id))
+            pp,ss=(j['title_prefix'],j['title_suffix']) if j else (pre,post)
+            target=decorate(e.value,pp,ss)
+            bare=undecorate(e.value,pp,ss)
+            if (coarse(e) in lookalikes or coarse_value(target) in lookalikes
+                    or (bare is not None and coarse_value(bare) in lookalikes)):
                 hold('A similar appointment already exists on the other calendar. No duplicate created.',e)
                 continue
-            marker=pend.get((s,e.id))
-            if marker and dest in remote and getattr(remote[dest],'ambiguous_create_hold',False):
+            marker=j['marker'] if j else None
+            if marker and getattr(remote[dest],'ambiguous_create_hold',False):
                 hold('A prior Outlook create could not be verified. Check the original calendar and logs before retrying.',e)
                 continue
-            ops.append(('create',s,e,None,marker))
-    ops.sort(key=lambda x:(x[0],x[1],x[2].id))
+            ops.append(Operation('create',side,e,None,marker,target,(dest if pp or ss else '',pp,ss)))
+    ops.sort(key=lambda x:(x.kind,x.side,x.source.id))
     excluded=sum(not valid(e) for v in snapshots.values() for e in v.values())
     return ops,held,excluded
 
-def fingerprint(ops):
-    return digest([(kind,side,x.id,x.version,x.value,
-                    y.id if y else None,y.version if y else None,y.value if y else None,marker)
-                   for kind,side,x,y,marker in ops])
+def fingerprint(ops,rules):
+    return digest([rules,[(op.kind,op.side,op.source.id,op.source.version,op.source.value,
+                          op.target.id if op.target else None,op.target.version if op.target else None,
+                          op.target.value if op.target else None,op.marker,op.payload,op.stamp) for op in ops]])
 
-def summary(ops,held,excluded):
-    return {'fingerprint':fingerprint(ops),'total':len(ops),'writes':sum(k in ('create','update') for k,*_ in ops),
-            'entries':[{'op':k,'side':s,'title':a.value['title'],'start':a.value['start']} for k,s,a,b,m in ops[:100]],
+def summary(ops,held,excluded,rules):
+    return {'fingerprint':fingerprint(ops,rules),'total':len(ops),'writes':sum(r.kind in ('create','update') for r in ops),
+            'entries':[{'op':r.kind,'side':r.side,'title':r.payload['title'],'start':r.payload['start']} for r in ops[:100]],
             'held':held[:35],'held_count':len(held),'excluded':excluded}
 
 def status(c,p,msg):
     c.execute('update pairs set last_run=?,status=? where id=?',(datetime.now(UTC).isoformat(timespec='seconds'),msg[:350],p))
     c.commit()
 
-def save_link(c,p,s,x,y):
+def save_link(c,p,s,x,y,stamp):
     a,b=(x,y) if s=='a' else (y,x)
-    c.execute('insert into links values(?,?,?,?,?) on conflict(pair,a) do update set b=excluded.b,a_sig=excluded.a_sig,b_sig=excluded.b_sig',
-              (p,a.id,b.id,sig(a),sig(b)))
+    c.execute('insert into links(pair,a,b,a_sig,b_sig,decorated_side,title_prefix,title_suffix) values(?,?,?,?,?,?,?,?) '
+              'on conflict(pair,a) do update set b=excluded.b,a_sig=excluded.a_sig,b_sig=excluded.b_sig,'
+              'decorated_side=excluded.decorated_side,title_prefix=excluded.title_prefix,title_suffix=excluded.title_suffix',
+              (p,a.id,b.id,sig(a),sig(b),*stamp))
     c.execute('delete from pending where pair=? and side=? and source=?',(p,s,x.id))
     c.commit()
 
@@ -356,7 +447,7 @@ def run(pair_id,*,apply=False,expected=None,auto=False):
         try:
             remote=clients(pair,configuration())
             ops,held,excluded=plan(c,pair_id,remote,allow_new_links=not auto)
-            info=summary(ops,held,excluded)
+            info=summary(ops,held,excluded,pair_rules(pair))
             if not apply:
                 return info
             if not auto and info['fingerprint']!=expected:
@@ -364,25 +455,26 @@ def run(pair_id,*,apply=False,expected=None,auto=False):
             if apply and info['writes']>(25 if auto else 100):
                 raise SyncError('Write limit exceeded. Reduce the sync window or prepare the calendars before applying.')
             done=0
-            for k,s,x,y,m in ops:
+            for k,s,x,y,m,payload,stamp in ops:
                 src,dest=remote[s],remote[other(s)]
                 require_same(x,src.get(x.id))
                 if k=='create':
                     marker=m or uuid4().hex
                     if not m:
-                        c.execute('insert into pending values(?,?,?,?)',(pair_id,s,x.id,marker))
+                        c.execute('insert into pending(pair,side,source,marker,title_prefix,title_suffix) values(?,?,?,?,?,?)',
+                                  (pair_id,s,x.id,marker,*stamp[1:]))
                         c.commit() # persist before doing a network write
-                    key=dest.create(x.value,marker)
+                    key=dest.create(payload,marker)
                     result=dest.get(key)
                 elif k=='update':
-                    dest.update(y,x.value)
+                    dest.update(y,payload)
                     result=dest.get(y.id)
                 else:
                     result=dest.get(y.id)
                     require_same(y,result)
-                if not valid(result) or result.value!=x.value:
+                if not valid(result) or result.value!=payload:
                     raise SyncError('Provider did not confirm the expected appointment after the operation. Review both calendars.')
-                save_link(c,pair_id,s,x,result)
+                save_link(c,pair_id,s,x,result,stamp)
                 done+=1
             if not auto:
                 c.execute('update pairs set armed=1 where id=?',(pair_id,))

@@ -185,7 +185,7 @@ def home():
         job=p['job']
         p['fresh']=(job.get('mode')=='preview' and job.get('value')
                     and time.monotonic()-job.get('finished',0)<LAST_PREVIEW)
-    return render_template('sync.html',pairs=pairs,calendars=config,
+    return render_template('sync.html',pairs=pairs,calendars=config,modes=core.MODES,
                            internal=current_app.config['SYNC_UI_ACCESS']=='internal')
 
 def permit_credentials():
@@ -333,8 +333,23 @@ def microsoft_disconnect(account):
 @bp.post('/pairs')
 def add():
     try:
-        core.create_pair(request.form.get('a',''),request.form.get('b',''),core.configuration())
+        core.create_pair(request.form.get('a',''),request.form.get('b',''),core.configuration(),request.form)
         flash('Pair created. Preview it before writing to either calendar.')
+    except SyncError as e:
+        flash(str(e))
+    return redirect(url_for('calendar_sync.home'))
+
+@bp.post('/pairs/<int:p>/settings')
+def pair_settings(p):
+    try:
+        if core.configure_pair(p,request.form):
+            # An old preview cannot be reused after the rules have changed.
+            with LOCK:
+                if not JOBS.get(p,{}).get('running'):
+                    JOBS.pop(p,None)
+            flash('Pair settings saved. Automatic sync is paused until you review and apply a new preview.')
+        else:
+            flash('Pair settings are unchanged.')
     except SyncError as e:
         flash(str(e))
     return redirect(url_for('calendar_sync.home'))

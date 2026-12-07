@@ -47,6 +47,14 @@ References: [Device sign-in](https://learn.microsoft.com/en-us/entra/identity-pl
 | Google Calendar | Configure Google OAuth, obtain offline consent from a user with edit access to the chosen calendar using the `https://www.googleapis.com/auth/calendar.events` scope, and store the refresh token in the named environment variable. Use that OAuth client’s ID/secret and the exact calendar ID from Google Calendar’s settings, not the alias `primary`. Token issuance/consent is outside the app; OAuth clients in Google’s Testing mode may issue short-lived refresh tokens. |
 | CalDAV | Use the final HTTPS URL for a single writable **calendar collection** (not an ICS link or the generic server homepage), the calendar account name, and an app password where required. The server must support CalDAV calendar-query REPORT and conditional PUT. A provider that needs OAuth-only CalDAV is not supported by the basic-auth adapter. Use the canonical final collection URL; redirects are refused. |
 
+## Pair direction and copied titles
+
+When creating a pair, choose **Two-way**, **First → second**, or **Second → first**. You can change this under **Pair settings**. One-way sync copies new events and forwards allowed updates only from the chosen source. A destination-only edit does not go back to the source; if it conflicts with a later source edit, preview holds the item for review rather than overwriting it. Deletions still never propagate.
+
+Optionally enter a **Title prefix** or **Title suffix**, including any space you want before or after the event title (for example, prefix `[Work] ` and suffix ` (Syncro)`). Preview shows the destination title. The rule applies to **new copies**. Existing titles aren’t mass-renamed. Each copy keeps its original decoration on later updates; edits flowing back in two-way mode do not carry the added text into the original. If someone removes the decoration on a linked copy, it is held until the text is restored.
+
+Saving changed rules pauses automatic sync and invalidates prior previews. Review and apply a fresh preview, then re-enable the worker for that pair if desired. Existing pairs upgrade to their previous two-way behavior without a decoration. Keep the database volume, and if you run the separate worker, stop it before upgrading and redeploy both services on the same image.
+
 ## What will sync, and what won’t
 
 - **Syncs:** New and edited one-off appointments without attendees, including all-day dates, title, start/end and location. Each calendar may be in only one active configured pair, including paused pairs, to prevent loops. Keep the same connection IDs and preserve the SQLite volume across updates.
