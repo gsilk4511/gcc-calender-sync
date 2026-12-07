@@ -41,7 +41,10 @@ RULE_COLUMNS={
              'a_copy_policy':"text not null default 'details'",'b_copy_policy':"text not null default 'details'",
              'c':"text not null default ''",'c_identity':"text not null default ''",
              'c_copy_policy':"text not null default 'details'",
-             'origin_affixes':"text not null default '{}'"},
+             'origin_affixes':"text not null default '{}'",
+             'bci_all_sources':"integer not null default 0"},
+    'bci_links':{'b_time':"text not null default ''",
+                 'b_detailed':"integer not null default 0"},
     'links':{'decorated_side':"text not null default ''",'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",
              'copy_side':"text not null default ''",'busy_only':'integer not null default 0'},
     'pending':{'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",'busy_only':'integer not null default 0'},
@@ -286,11 +289,12 @@ def create_pair(a,b,config,form=None,*,third=''):
     if len(set(names))!=len(names) or any(n not in config for n in names):
         raise SyncError('Select different configured calendars for each slot.')
     kinds=[config[n]['kind'] for n in names]
+    full=0
     if 'bci' in kinds:
         if len(kinds)!=3 or kinds[0]!='outlook' or kinds[2]!='bci' or kinds[1]=='bci':
             raise SyncError('For BCI Ops, choose Outlook dispatch first, visibility calendar second, and BCI Ops third.')
         from . import bci_group
-        bci_group.validate(rule,form)
+        full=bci_group.validate(rule,form)
     ids=[identity(config[n]) for n in names]
     if len(set(ids))!=len(ids):
         raise SyncError('Selections refer to the same calendar.')
@@ -298,9 +302,9 @@ def create_pair(a,b,config,form=None,*,third=''):
     policy=groups.validate_rules(rule,form) if third else 'details'
     with exclusive(),db() as c:
         assert_free(c,names,ids)
-        return c.execute('insert into pairs(a,b,a_identity,b_identity,sync_mode,title_prefix,title_suffix,a_copy_policy,b_copy_policy,c,c_identity,c_copy_policy,origin_affixes) '
-                         'values(?,?,?,?,?,?,?,?,?,?,?,?,?)',(a,b,*ids[:2],*rule,third,ids[2] if third else '',policy,
-                           origin_affixes(form,'abc' if third else 'ab'))).lastrowid
+        return c.execute('insert into pairs(a,b,a_identity,b_identity,sync_mode,title_prefix,title_suffix,a_copy_policy,b_copy_policy,c,c_identity,c_copy_policy,origin_affixes,bci_all_sources) '
+                         'values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(a,b,*ids[:2],*rule,third,ids[2] if third else '',policy,
+                           origin_affixes(form,'abc' if third else 'ab'),full)).lastrowid
 
 def get_pair(c,p):
     x=c.execute('select * from pairs where id=?',(p,)).fetchone()
@@ -312,7 +316,10 @@ def clients(pair,config):
     members={s:pair[s] for s in 'abc' if pair[s]}
     if any(n not in config or identity(config[n])!=pair[s+'_identity'] for s,n in members.items()):
         raise SyncError('A connection now points to a different calendar. No sync performed.')
-    return {s:provider_for(n,config[n]) for s,n in members.items()}
+    remote={s:provider_for(n,config[n]) for s,n in members.items()}
+    if pair['bci_all_sources'] and 'c' in remote and config[pair['c']]['kind']=='bci':
+        remote['c'].enable_expanded_scope()
+    return remote
 
 def range_now():
     now=datetime.now(UTC).replace(hour=0,minute=0,second=0,microsecond=0)

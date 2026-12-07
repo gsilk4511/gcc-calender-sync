@@ -46,6 +46,14 @@ class BCI(HTTP):
         if self.json(self.api('GET','/status')) != {'id':self.identity,'version':1}:
             raise SyncError('BCI Ops did not confirm the expected calendar API.')
 
+    def enable_expanded_scope(self):
+        # This header is sent only by explicitly enabled three-source groups.
+        # An older BCI service must not quietly preview against a partial scope.
+        self.headers['X-BCI-Calendar-Scope']='all'
+        status=self.json(self.api('GET','/status'))
+        if status.get('id')!=self.identity or status.get('version')!=1 or status.get('scope') not in ('all','allowlist'):
+            raise SyncError('Three-source sync needs BCI Ops 0.10.42 or later for automatic booking discovery.')
+
     def parse(self, row):
         try:
             v = row['value']

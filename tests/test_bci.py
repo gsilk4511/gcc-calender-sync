@@ -141,6 +141,69 @@ class TestBCI(unittest.TestCase):
             core.run(self.p)
         self.assertEqual(self.bci.created,0)
 
+    def test_full_mode_uses_all_three_originals_without_echoing_copies(self):
+        core.configure_pair(self.p,{'bci_all_sources':'1','a_title_prefix':'[A] ','b_title_prefix':'[B] ',
+                                    'c_title_prefix':'[C] '})
+        self.dispatch.set('outlook',appointment('Dispatch original'),blocks_time=True)
+        self.busy.set('syncro',appointment('Syncro original',3),blocks_time=True)
+        self.bci.seed('native',appointment('BCI original',6))
+        for _ in range(3):
+            self.sync()
+        titles=lambda x:{e.value['title'] for e in x.events.values()}
+        self.assertEqual(titles(self.dispatch),{'Dispatch original','[B] Syncro original','[C] BCI original'})
+        self.assertEqual(titles(self.busy),{'Syncro original','[A] Dispatch original','[C] BCI original'})
+        self.assertEqual(titles(self.bci),{'Dispatch original','Syncro original','BCI original'})
+        self.assertEqual(core.run(self.p)['writes'],0)
+        self.busy.set('syncro',appointment('Updated in Syncro',4),blocks_time=True)
+        self.sync()
+        self.assertIn('[B] Updated in Syncro',titles(self.dispatch))
+        self.assertIn('Updated in Syncro',titles(self.bci))
+        self.assertEqual(core.run(self.p)['writes'],0)
+
+    def test_existing_busy_copy_promotes_only_after_review_and_keeps_event_id(self):
+        self.bci.seed('native',appointment('BCI original'))
+        self.sync(); self.sync()
+        copy_id=next(iter(self.busy.events))
+        self.assertEqual(self.busy.get(copy_id).value['title'],'[BCI] Busy')
+        core.configure_pair(self.p,{'bci_all_sources':'1'})
+        preview=core.run(self.p)
+        self.assertEqual(preview['writes'],1)
+        self.assertEqual(self.busy.get(copy_id).value['title'],'[BCI] Busy')
+        self.sync()
+        self.assertEqual(self.busy.get(copy_id).value['title'],'[BCI] BCI original')
+        self.assertEqual(len(self.busy.events),1)
+        core.configure_pair(self.p,{'bci_all_sources':'0'})
+        self.sync()
+        self.assertEqual(self.busy.get(copy_id).value['title'],'[BCI] Busy')
+
+    def test_full_mode_holds_conflicting_external_edits(self):
+        core.configure_pair(self.p,{'bci_all_sources':'1'})
+        self.bci.seed('native',appointment('Native'))
+        self.sync(); self.sync()
+        left=next(iter(self.dispatch.events.values()))
+        right=next(iter(self.busy.events.values()))
+        self.dispatch.set(left.id,appointment('[BCI] Native',3),left.marker)
+        self.busy.set(right.id,appointment('[BCI] Native',5),right.marker)
+        preview=core.run(self.p)
+        self.assertEqual(preview['writes'],0)
+        self.assertEqual(preview['held_count'],1)
+        self.assertEqual(self.bci.events['native'].value['start'],appointment('Native')['start'])
+
+    def test_full_mode_never_propagates_an_unreviewed_syncro_deletion(self):
+        core.configure_pair(self.p,{'bci_all_sources':'1'})
+        self.busy.set('original',appointment('Syncro appointment'))
+        self.sync(); self.sync()
+        del self.busy.events['original']
+        preview=core.run(self.p)
+        self.assertEqual(preview['writes'],0)
+        self.assertEqual(len(preview['bci_delete_reviews']),1)
+        self.assertEqual(preview['bci_delete_reviews'][0]['side'],'b')
+        self.assertEqual(len(self.bci.events),1)
+        selected=preview['bci_delete_reviews'][0]['key']
+        self.assertEqual(self.sync(bci_deletes=(selected,))['writes'],2)
+        self.assertEqual(len(self.bci.events),0)
+        self.assertEqual(len(self.dispatch.events),0)
+
     def test_dispatch_and_bci_origins_get_different_labels_without_busy_leaks(self):
         core.configure_pair(self.p,{'a_title_prefix':'[Outlook] ','a_title_suffix':' (O)',
                                     'c_title_prefix':'[BCI] ','c_title_suffix':' (C)'})
@@ -238,6 +301,18 @@ class TestBCI(unittest.TestCase):
         self.assertEqual(next_['content'].count('[BCI Crew]'),1)
         self.assertRaises(SyncError,merged_crew_body,{'content':'[BCI Crew] broken'},['C'])
 
+    def test_expanded_scope_is_requested_explicitly_and_old_bci_cannot_silently_fall_back(self):
+        env={'SYNC_BCI_ORIGIN':'http://bci-calendar:3110','SYNC_BCI_PRIVATE_HTTP':'1','BCI_TEST_TOKEN':'A'*64}
+        with patch.dict(os.environ,env):
+            remote=BCI({'origin':env['SYNC_BCI_ORIGIN'],'calendar_id':'pilot','secret_env':'BCI_TEST_TOKEN'})
+            self.assertNotIn('X-BCI-Calendar-Scope',remote.headers)
+            with patch.object(remote,'api',return_value=object()), patch.object(remote,'json',return_value={'id':'pilot','version':1}):
+                with self.assertRaisesRegex(SyncError,'0.10.42'):
+                    remote.enable_expanded_scope()
+            with patch.object(remote,'api',return_value=object()), patch.object(remote,'json',return_value={'id':'pilot','version':1,'scope':'all'}):
+                remote.enable_expanded_scope()
+                self.assertEqual(remote.headers['X-BCI-Calendar-Scope'],'all')
+
     def test_bci_network_endpoint_is_pinned_and_proxies_disabled(self):
         config={'kind':'bci','origin':'http://bci-calendar:3110','calendar_id':'pilot','_credentials':{'token':'x'*43}}
         with patch.dict(os.environ,{'SYNC_BCI_ORIGIN':'http://bci-calendar:3110','SYNC_BCI_PRIVATE_HTTP':'1'}):
@@ -256,6 +331,22 @@ class BCIWebTest(test_sync.WebTest):
                          'calendar_id':'outlook','client_id':'test','secret_env':'PLACEHOLDER'}
         config['third']={'kind':'bci','origin':'http://bci-calendar:3110','calendar_id':'pilot','secret_env':'PLACEHOLDER'}
         path.write_text(json.dumps(config))
+
+    def test_group_form_enables_three_sources_without_recreating_links(self):
+        csrf=self.login()
+        self.client.post('/sync/pairs',data={'a':'first','b':'second','c':'third','csrf':csrf})
+        before=self.client.get('/sync/').data
+        self.assertIn(b'How the second calendar participates',before)
+        self.assertIn(b'All three calendars send and receive titles and locations',before)
+        with core.db() as db:
+            db.execute('update pairs set auto=1,armed=1 where id=1')
+        result=self.client.post('/sync/pairs/1/settings',data={'csrf':csrf,'bci_all_sources':'1',
+            'a_title_prefix':'[A] ','b_title_prefix':'[B] ','c_title_prefix':'[C] '},follow_redirects=True)
+        self.assertIn(b'Three source calendars',result.data)
+        with core.db() as db:
+            row=core.get_pair(db,1)
+            self.assertEqual((row['bci_all_sources'],row['auto'],row['armed']),(1,0,0))
+            self.assertEqual(core.source_affixes(row)['b'],('[B] ',''))
 
     def test_form_preview_rebuilds_plan_for_explicit_work_order_selection(self):
         csrf=self.login()

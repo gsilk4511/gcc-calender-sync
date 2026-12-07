@@ -26,9 +26,13 @@ ZONE = ZoneInfo('America/New_York')
 SIDES = 'abc'
 
 
-def validate(rule, form):
+def validate(rule, form, *, existing=0):
     if rule[0] != 'both' or rule[3:] != ('details','details') or form.get('c_copy_policy','details') != 'details':
-        raise SyncError('BCI groups require two-way detailed sync for dispatch. The second calendar always receives Busy-only copies.')
+        raise SyncError('Use two-way sync and Title and location for BCI groups. The separate three-source switch controls the second calendar.')
+    setting=form.get('bci_all_sources',str(existing))
+    if setting not in ('0','1'):
+        raise SyncError('Choose how the second calendar participates.')
+    return int(setting)
 
 
 def check_layout(items):
@@ -73,17 +77,20 @@ class Op:
     reviewed_absence: str = ''
     prefix: str = ''
     suffix: str = ''
+    busy_only: bool = False
 
     def signature(self):
         return (self.kind,self.side,self.dest_side,self.family,self.payload,etag(self.source),etag(self.target),
                 [(s,etag(e)) for s,e in self.guards],self.marker,self.order_id,self.names,self.reviewed_absence,
-                self.prefix,self.suffix)
+                self.prefix,self.suffix,self.busy_only)
 
 
 def plan(db,row,remote,*,choices=None,delete_review=()):
     p=row['id']
     choices=choices or {}
     delete_review=set(delete_review)
+    full=bool(row['bci_all_sources'])
+    sources=SIDES if full else 'ac'
     start,end=c.range_now()
     scans={s:remote[s].snapshot(start,end) for s in SIDES}
     dbrows={(x['origin'],x['original']):x for x in db.execute('select * from bci_links where pair=?',(p,))}
@@ -112,7 +119,7 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
         if e:
             recognized[k[2]].add(e.id)
     options,reviewables,held,ops=[],[],[],[]
-    exclusions=Counter(e.skip_reason or 'Unsupported or non-BCI booking type' for s in 'ac' for e in scans[s].values()
+    exclusions=Counter(e.skip_reason or 'Unsupported or non-BCI booking type' for s in sources for e in scans[s].values()
                        if not eligible(e))
     skipped=Counter()
     approved={o['id']:o['title'] for o in remote['c'].workorders() if o.get('scheduledCrew')}
@@ -131,7 +138,7 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
         return Op(kind,source,dest,family,payload,src,target,**extra)
 
     candidates={**dbrows}
-    for s in 'ac':
+    for s in sources:
         for e in scans[s].values():
             if not eligible(e) or e.id in recognized[s]:
                 continue
@@ -144,7 +151,7 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
     lookups=0
     for family,stored in sorted(candidates.items()):
         origin,key=family
-        if stored and stored['closed']:
+        if (stored and stored['closed']) or (origin=='b' and not full):
             continue
         pre,suf=(stored['title_prefix'],stored['title_suffix']) if stored else affixes[origin]
         ids={s:(stored[s+'_id'] if stored else key if s==origin else None) for s in SIDES}
@@ -173,14 +180,14 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
                 recovered[s]=(copy,j)
             elif ids[s] or (copy and not c.valid(copy)):
                 hold('An interrupted copy needs manual verification before retrying.',live.get(origin))
-                if s=='b':
+                if s=='b' and not full:
                     busy_blocked=True
                     continue
                 stale=True
                 break
             elif getattr(remote[s],'ambiguous_create_hold',False):
                 hold('An earlier Outlook create did not return a confirmed result. Check the calendar before retrying.',live.get(origin))
-                if s=='b':
+                if s=='b' and not full:
                     busy_blocked=True
                     continue
                 stale=True
@@ -189,18 +196,22 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
             continue
         a,b,bc=(live[s] for s in SIDES)
         guards=tuple((s,e) for s,e in live.items() if c.valid(e))
-        if stored and ((ids['a'] and a is None) or (ids['c'] and bc is None)):
+        if stored and ((ids['a'] and a is None) or (ids['c'] and bc is None)
+                       or (origin=='b' and ids['b'] and b is None)):
             c_gone=bool(ids['c'] and bc is None and remote['c'].deleted(ids['c']))
             # Outlook 404 alone can mean more than deletion. Require a second
             # lookup, verified calendar access, and a person's explicit selection.
             a_absent=bool(ids['a'] and a is None and not remote['a'].mailbox_has(ids['a']))
+            b_absent=bool(origin=='b' and ids['b'] and b is None and hasattr(remote['b'],'mailbox_has')
+                          and not remote['b'].mailbox_has(ids['b']))
+            missing_external='b' if b_absent else 'a' if a_absent else ''
             review_key=action_key(family)
-            if a_absent and not c_gone and eligible(bc):
-                reviewables.append({'key':review_key,'title':bc.value['title']})
-            if not c_gone and not (a_absent and review_key in delete_review):
+            if missing_external and not c_gone and eligible(bc):
+                reviewables.append({'key':review_key,'title':bc.value['title'],'side':missing_external})
+            if not c_gone and not (missing_external and review_key in delete_review):
                 hold('A linked appointment was not found. No deletion was inferred.',bc or a)
                 continue
-            vanished='c' if c_gone else 'a'
+            vanished='c' if c_gone else missing_external
             cleanup=[]
             rejected=False
             for side,target in live.items():
@@ -222,28 +233,34 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
         if (ids['a'] and not eligible(a)) or (ids['c'] and not eligible(bc)):
             hold('A linked booking is no longer eligible for BCI sync.',bc or a)
             continue
-        if origin=='a' and not eligible(a) or origin=='c' and not eligible(bc):
+        if not eligible(live[origin]):
             continue
+        def detail(value,dest):
+            return value if dest in (origin,'c') else c.decorate(value,pre,suf)
+
         if not stored:
             source=live[origin]
-            dest='c' if origin=='a' else 'a'
-            decorated=c.coarse_value(c.decorate(source.value,pre,suf)) if origin=='c' else c.coarse(source)
-            if c.coarse(source) in similar[dest] or decorated in similar[dest]:
+            destinations=[s for s in SIDES if s!=origin] if full else ['c' if origin=='a' else 'a']
+            if any(c.coarse(source) in similar[d] or c.coarse_value(detail(source.value,d)) in similar[d]
+                   for d in destinations):
                 hold('A similar booking already exists. No duplicate was created.',source)
                 continue
         selected=''
-        if bc is None and a:
+        if bc is None and origin in 'ab':
             selection_key=action_key(family)
             selected=choices.get(selection_key,'')
             if selected and selected not in approved:
                 raise SyncError('The selected work order is no longer available or has no assigned crew.')
-            options.append({'key':selection_key,'title':a.value['title'],'selected':selected})
-        if not stored or not a or not bc:
+            options.append({'key':selection_key,'title':live[origin].value['title'],'selected':selected})
+        if not a or not bc:
             source=live[origin]
-            desired=source.value
-            dest='c' if origin=='a' else 'a'
-            rendering=desired if dest=='c' else c.decorate(desired,pre,suf)
+            dest='c' if not bc else 'a'
+            desired=bc.value if bc and dest=='a' else source.value
+            rendering=detail(desired,dest)
             journal=pending.get((*family,dest))
+            if dest not in recovered and c.coarse_value(rendering) in similar[dest]:
+                hold('A similar booking already exists. No duplicate was created.',source)
+                continue
             intent=c.digest([rendering,selected])
             if journal and journal['intent']!=intent:
                 hold('An unconfirmed write no longer matches this plan. No retry performed.',source)
@@ -263,57 +280,76 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
             # Wait for the BCI/dispatch link before projecting a Busy block.
             continue
 
-        # BCI work-order title and place are derived from its work order; Outlook
-        # may change the scheduled time but not the underlying project data.
-        av=c.undecorate(a.value,pre,suf) if origin=='c' else a.value
-        cv=bc.value
-        if av is None:
-            hold('Restore the BCI title prefix and suffix before sending an Outlook edit back.',a)
+        # Work-order metadata stays authoritative in BCI. Detailed external
+        # calendars can propose a new time, but not change the work order.
+        b_was_detail=bool(stored['b_detailed']) or origin=='b'
+        b_participates=full and b_was_detail and b is not None
+        if b_participates and not eligible(b):
+            hold('A linked booking is no longer eligible for BCI sync.',bc)
             continue
-        a_any,c_any=(c.sig(a)!=stored['a_sig'],c.sig(bc)!=stored['c_sig'])
+        external=('a','b') if b_participates else ('a',)
+        raw={'c':bc.value}
+        for side in external:
+            raw[side]=live[side].value if side==origin else c.undecorate(live[side].value,pre,suf)
+            if raw[side] is None:
+                hold('Restore the title prefix and suffix on the copied event before syncing it back.',live[side])
+                break
+        if any(raw.get(side) is None for side in external):
+            continue
         is_visit=bc.bci_kind=='visit'
-        avd,cvd=(clock_values(av),clock_values(cv)) if is_visit else (av,cv)
-        a_changed,c_changed=((c.digest(avd)!=stored['a_time'],c.digest(cvd)!=stored['c_time'])
-                             if is_visit else (a_any,c_any))
-        if a_changed and c_changed and avd!=cvd:
-            # BCI visit metadata can change independently of the actual booking.
-            hold('Both BCI and Outlook changed this booking. Resolve the conflict before syncing.',bc)
+        edited={}
+        changed=False
+        for side,value in raw.items():
+            differs=c.sig(live[side])!=stored[side+'_sig']
+            changed=changed or differs
+            comparable=clock_values(value) if is_visit else value
+            has_edit=(c.digest(comparable)!=stored[side+'_time'] if is_visit else differs)
+            if has_edit:
+                edited[side]=comparable
+        if len({c.digest(value) for value in edited.values()})>1:
+            hold('More than one calendar changed this booking. Resolve the conflict before syncing.',bc)
             continue
-        chosen=({**cv,**avd} if is_visit else av) if a_changed and not c_changed else cv
-        next_a=c.decorate(chosen,pre,suf) if origin=='c' else chosen
-        next_b=c.busy_value(chosen,pre,suf)
+        edit=next(iter(edited.values()),None)
+        chosen=({**bc.value,**edit} if is_visit else edit) if edit else bc.value
+        next_a=detail(chosen,'a')
+        b_to_busy=not full
+        next_b=c.busy_value(chosen,pre,suf) if b_to_busy else detail(chosen,'b')
         crew=bc.crew if is_visit else None
         crew_change=crew is not None and c.digest(crew)!=stored['crew_sig']
         todo=[]
-        if cv!=chosen:
-            todo.append(make('update','a','c',family,chosen,a,bc,guards=guards))
+        if bc.value!=chosen:
+            side=next((s for s in external if s in edited),'a')
+            todo.append(make('update',side,'c',family,chosen,live[side],bc,guards=guards))
         if a.value!=next_a or crew_change:
             todo.append(make('update','c','a',family,next_a,bc,a,guards=guards,names=crew))
         if busy_blocked:
             pass
         elif b:
-            if not c.valid(b) or c.sig(b)!=stored['b_sig'] or b.blocks_time is not True:
-                hold('The visibility copy was independently changed. Restore it to resume Busy-only updates.',bc)
-            elif b.value!=next_b:
-                todo.append(make('update','c','b',family,next_b,bc,b,guards=guards))
+            if not c.valid(b) or (not b_participates and c.sig(b)!=stored['b_sig']) or (
+                    not b_was_detail and b.blocks_time is not True):
+                hold('The second calendar copy was independently changed. Review it before syncing.',bc)
+            elif b.value!=next_b or b_was_detail==b_to_busy:
+                todo.append(make('update','c','b',family,next_b,bc,b,guards=guards,busy_only=b_to_busy))
         elif ids['b']:
-            hold('The Busy-only copy is missing. No other calendar was deleted.',bc)
+            hold('The second calendar copy is missing. No other calendar was deleted.',bc)
         else:
             j=pending.get((*family,'b'))
             intent=c.digest([next_b,''])
             if j and j['intent']!=intent:
-                hold('An unconfirmed Busy-only write needs review before retrying.',bc)
+                hold('An unconfirmed second-calendar write needs review before retrying.',bc)
             elif 'b' in recovered:
                 copy,j=recovered['b']
-                if copy.value==next_b and copy.blocks_time is True:
-                    todo.append(make('recover','c','b',family,next_b,bc,copy,guards=guards,marker=j['marker']))
+                if copy.value==next_b and (not b_to_busy or copy.blocks_time is True):
+                    todo.append(make('recover','c','b',family,next_b,bc,copy,
+                                     guards=guards,marker=j['marker'],busy_only=b_to_busy))
                 else:
-                    hold('An unconfirmed Busy-only copy needs review.',bc)
-            elif c.coarse_value(next_b) in similar['b']:
-                hold('A matching Busy block is already on the visibility calendar.',bc)
+                    hold('An unconfirmed second-calendar copy needs review.',bc)
+            elif c.coarse_value(next_b) in similar['b'] or (full and c.coarse_value(chosen) in similar['b']):
+                hold('A matching event is already on the second calendar.',bc)
             else:
-                todo.append(make('create','c','b',family,next_b,bc,guards=guards,marker=j['marker'] if j else ''))
-        if a_any or c_any:
+                todo.append(make('create','c','b',family,next_b,bc,guards=guards,
+                                 marker=j['marker'] if j else '',busy_only=b_to_busy))
+        if changed:
             todo.append(make('baseline','c','c',family,chosen,bc,guards=guards))
         ops.extend(todo)
     # Avoid cross-family duplicate writes on an identical target/time.
@@ -337,7 +373,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
         ops,held,exclusions,skipped,options,reviewables,approved=plan(db,row,remote,choices=choices,
                                                                   delete_review=delete_review)
         info={
-            'fingerprint':c.digest([list(c.pair_rules(row)),row['origin_affixes'],row['a_identity'],row['b_identity'],row['c_identity'],
+            'fingerprint':c.digest([list(c.pair_rules(row)),row['origin_affixes'],row['bci_all_sources'],row['a_identity'],row['b_identity'],row['c_identity'],
                 choices or {},sorted(delete_review),[op.signature() for op in ops]]),
             'total':len(ops),'writes':sum(op.kind in ('create','update','delete') for op in ops),
             'held_count':len(held),'excluded':sum(exclusions.values()),
@@ -369,7 +405,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                     require_same(changes.get(key,e),remote[s].get(e.id))
             if op.reviewed_absence:
                 confirmed=(remote['c'].deleted(op.reviewed_absence) if op.side=='c'
-                           else remote['a'].get(op.reviewed_absence) is None and not remote['a'].mailbox_has(op.reviewed_absence))
+                           else remote[op.side].get(op.reviewed_absence) is None and not remote[op.side].mailbox_has(op.reviewed_absence))
                 if not confirmed:
                     raise SyncError('The original deletion could no longer be confirmed. Preview again.')
             dest=remote[op.dest_side]
@@ -390,18 +426,21 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                     if op.dest_side=='c':
                         result=dest.create(op.payload,marker,order_id=op.order_id)
                     else:
-                        key=dest.create(op.payload,marker,busy_only=True) if op.dest_side=='b' else dest.create(op.payload,marker)
+                        key=dest.create(op.payload,marker,busy_only=op.busy_only) if op.dest_side=='b' else dest.create(op.payload,marker)
                         result=dest.get(key)
                 else:
                     result=dest.get(op.target.id)
                     require_same(op.target,result)
                 verified=c.valid(result) and (result.value==op.payload if not op.order_id else
                          result.workorder==op.order_id and clock_values(result.value)==clock_values(op.payload))
-                if not verified or (op.dest_side=='b' and result.blocks_time is not True):
+                if not verified or (op.busy_only and result.blocks_time is not True):
                     raise SyncError('The destination did not confirm the expected appointment.')
                 db.execute(f'update bci_links set {op.dest_side}_id=?,{op.dest_side}_sig=? '
                            'where pair=? and origin=? and original=?',(result.id,c.sig(result),p,*op.family))
-                if op.dest_side in 'ac':
+                if op.dest_side=='b':
+                    db.execute('update bci_links set b_detailed=? where pair=? and origin=? and original=?',
+                               (int(not op.busy_only),p,*op.family))
+                if op.dest_side in SIDES:
                     db.execute(f'update bci_links set {op.dest_side}_time=? where pair=? and origin=? and original=?',
                                (c.digest(clock_values(result.value)),p,*op.family))
                 db.execute('delete from bci_pending where pair=? and origin=? and original=? and dest=?',(p,*op.family,op.dest_side))
@@ -412,15 +451,18 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                 if op.dest_side=='a':
                     dest.update_dispatch(target,op.payload,op.names)
                 elif op.dest_side=='b':
-                    dest.update(target,op.payload,busy_only=True)
+                    dest.update(target,op.payload,busy_only=op.busy_only)
                 else:
                     dest.update(target,op.payload)
                 result=dest.get(target.id)
-                if not c.valid(result) or result.value!=op.payload or (op.dest_side=='b' and result.blocks_time is not True):
+                if not c.valid(result) or result.value!=op.payload or (op.busy_only and result.blocks_time is not True):
                     raise SyncError('The destination did not confirm the expected appointment.')
                 db.execute(f'update bci_links set {op.dest_side}_sig=? where pair=? and origin=? and original=?',
                            (c.sig(result),p,*op.family))
-                if op.dest_side in 'ac':
+                if op.dest_side=='b':
+                    db.execute('update bci_links set b_detailed=? where pair=? and origin=? and original=?',
+                               (int(not op.busy_only),p,*op.family))
+                if op.dest_side in SIDES:
                     db.execute(f'update bci_links set {op.dest_side}_time=? where pair=? and origin=? and original=?',
                                (c.digest(clock_values(result.value)),p,*op.family))
                 if op.dest_side=='a' and op.names is not None:
@@ -440,6 +482,12 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                 db.execute('update bci_links set a_sig=?,c_sig=?,a_time=?,c_time=? where pair=? and origin=? and original=?',
                            (c.sig(fresh['a']),c.sig(fresh['c']),c.digest(clock_values(fresh['a'].value)),
                             c.digest(clock_values(fresh['c'].value)),p,*op.family))
+                if row['bci_all_sources'] and 'b' in fresh:
+                    detail_flag=db.execute('select b_detailed from bci_links where pair=? and origin=? and original=?',
+                                           (p,*op.family)).fetchone()[0]
+                    if detail_flag or op.family[0]=='b':
+                        db.execute('update bci_links set b_sig=?,b_time=? where pair=? and origin=? and original=?',
+                                   (c.sig(fresh['b']),c.digest(clock_values(fresh['b'].value)),p,*op.family))
             db.commit()
             history.applied(db,run_id,op.kind in ('create','update','delete'))
             done+=1
