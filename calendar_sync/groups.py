@@ -43,13 +43,21 @@ def configure(db, row, rule, form, affixes):
         if setting not in ('0','1'):
             raise SyncError('Choose how to handle deletion of Outlook originals.')
         outlook_deletes=int(setting)
+    d_delete=row['d_delete']
+    if row['d']:
+        if not full:
+            raise SyncError('Keep all three calendars active while the fourth sender is attached.')
+        d_value=form.get('d_delete',str(d_delete))
+        if d_value not in ('0','1'):
+            raise SyncError('Choose whether to remove linked fourth-calendar appointments.')
+        d_delete=int(d_value)
     policy = validate_rules(rule, form)
     mirrors=c.outlook_mirror_setting(form,row['outlook_mirrors'])
-    if (*c.pair_rules(row), row['c_copy_policy'], row['origin_affixes'], row['bci_all_sources'], row['bci_outlook_deletes'], row['outlook_mirrors']) == (*rule, policy, affixes, full, outlook_deletes, mirrors):
+    if (*c.pair_rules(row), row['c_copy_policy'], row['origin_affixes'], row['bci_all_sources'], row['bci_outlook_deletes'], row['outlook_mirrors'], row['d_delete']) == (*rule, policy, affixes, full, outlook_deletes, mirrors, d_delete):
         return False
     db.execute('update pairs set sync_mode=?,title_prefix=?,title_suffix=?,a_copy_policy=?,b_copy_policy=?,'
-               'c_copy_policy=?,origin_affixes=?,bci_all_sources=?,bci_outlook_deletes=?,outlook_mirrors=?,auto=0,armed=0,status=? where id=?',
-               (*rule, policy, affixes,full,outlook_deletes,mirrors, 'Rules changed. Automatic sync is paused; run a fresh preview.', row['id']))
+               'c_copy_policy=?,origin_affixes=?,bci_all_sources=?,bci_outlook_deletes=?,outlook_mirrors=?,d_delete=?,auto=0,armed=0,status=? where id=?',
+               (*rule, policy, affixes,full,outlook_deletes,mirrors,d_delete, 'Rules changed. Automatic sync is paused; run a fresh preview.', row['id']))
     db.execute('delete from bci_missing_originals where pair=?',(row['id'],))
     return True
 
@@ -57,7 +65,7 @@ def configure(db, row, rule, form, affixes):
 def expand(pair_id, third, form):
     with c.exclusive(), c.db() as db:
         row = c.get_pair(db, pair_id)
-        if row['c'] or row['sync_mode'] != 'both':
+        if row['c'] or row['archived'] or row['sync_mode'] != 'both':
             raise SyncError('Only an existing two-way pair can be expanded to three calendars.')
         cfg = c.configuration(db)
         if third not in cfg:

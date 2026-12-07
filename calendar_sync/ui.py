@@ -179,16 +179,21 @@ def home():
     except SyncError as e:
         config={}; flash(str(e))
     with core.db() as c:
-        pairs=[dict(row) for row in c.execute('select * from pairs order by id')]
+        pairs=[dict(row) for row in c.execute('select * from pairs where archived=0 order by id')]
+        archived=[dict(row) for row in c.execute('select * from pairs where archived=1 order by id')]
+    for row in archived:
+        row['title']=' ↔ '.join(config.get(row[s],{}).get('label',row[s]) for s in 'ab')
     for p in pairs:
-        p['names']={side:config.get(p[side],{}).get('label',p[side]) for side in 'abc' if p[side]}
+        p['names']={side:config.get(p[side],{}).get('label',p[side]) for side in 'abcd' if p[side]}
         p['affixes']=core.source_affixes(p)
         p['is_bci']=config.get(p['c'],{}).get('kind')=='bci'
+        p['fourth_options']={k:v for k,v in config.items()
+                             if v.get('kind')=='outlook' and k not in {p[s] for s in 'abc'}}
         p['job']=load_job(p['id'])
         job=p['job']
         p['fresh']=(job.get('mode')=='preview' and job.get('value')
                     and time.monotonic()-job.get('finished',0)<LAST_PREVIEW)
-    return render_template('sync.html',pairs=pairs,calendars=config,modes=core.MODES,copy_modes=core.COPY_MODES,group_mode=groups.MODE_LABEL,bci_mode=bci_group.MODE,
+    return render_template('sync.html',pairs=pairs,archived=archived,calendars=config,modes=core.MODES,copy_modes=core.COPY_MODES,group_mode=groups.MODE_LABEL,bci_mode=bci_group.MODE,
                            internal=current_app.config['SYNC_UI_ACCESS']=='internal')
 
 def permit_credentials():
@@ -357,7 +362,7 @@ def run_history(p):
         config=core.configuration()
     except SyncError:
         config={}
-    names=[config.get(pair[k],{}).get('label',pair[k]) for k in 'abc' if pair[k]]
+    names=[config.get(pair[k],{}).get('label',pair[k]) for k in 'abcd' if pair[k]]
     return render_template('history.html',pair=pair,names=names,runs=runs,page=page,has_more=has_more,
                            modes={**core.MODES,'group':groups.MODE_LABEL,'bci':bci_group.MODE},limit=history.LIMIT)
 
@@ -387,6 +392,20 @@ def expand(p):
     except SyncError as e:
         flash(str(e))
     return redirect(url_for('calendar_sync.home'))
+
+@bp.post('/pairs/<int:p>/add-fourth')
+def add_fourth(p):
+    from . import fourth
+    try:
+        fourth.attach(p,request.form.get('d',''),request.form)
+        with LOCK:
+            if not JOBS.get(p,{}).get('running'):
+                JOBS.pop(p,None)
+        flash('Fourth Outlook sender added. No calendars changed. Preview before writing.')
+    except SyncError as e:
+        flash(str(e))
+    return redirect(url_for('calendar_sync.home'))
+
 
 @bp.post('/pairs/<int:p>/relink')
 def relink(p):
@@ -464,6 +483,8 @@ def pair_action(p,action):
             enqueue(p,'apply',expected,bci_choices=j.get('bci_choices'),bci_deletes=j.get('bci_deletes',()))
         else:
             with core.exclusive(),core.db() as c:
+                if core.get_pair(c,p)['archived']:
+                    raise SyncError('This sync was retired when its calendar joined a group.')
                 if action=='enable' and (not core.get_pair(c,p)['armed'] or request.form.get('confirm')!='yes'):
                     raise SyncError('Complete a manual sync and confirm before enabling automatic writes.')
                 c.execute('update pairs set auto=? where id=?',(action=='enable',p))

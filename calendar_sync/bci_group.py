@@ -90,11 +90,12 @@ class Op:
     prefix: str = ''
     suffix: str = ''
     busy_only: bool = False
+    absences: tuple = ()
 
     def signature(self):
         return (self.kind,self.side,self.dest_side,self.family,self.payload,etag(self.source),etag(self.target),
                 [(s,etag(e)) for s,e in self.guards],self.marker,self.order_id,self.names,self.reviewed_absence,
-                self.prefix,self.suffix,self.busy_only)
+                self.prefix,self.suffix,self.busy_only,self.absences)
 
 
 def calendar_day(e):
@@ -309,20 +310,24 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
     full=bool(row['bci_all_sources'])
     sources=SIDES if full else 'ac'
     start,end=c.range_now()
-    scans={s:remote[s].snapshot(start,end) for s in SIDES}
+    active=SIDES+('d' if row['d'] else '')
+    if row['d'] and 'd' not in remote:
+        raise SyncError('The fourth Outlook calendar is not connected.')
+    scans={s:remote[s].snapshot(start,end) for s in active}
     dbrows={(x['origin'],x['original']):x for x in db.execute('select * from bci_links where pair=?',(p,))}
     pending={(r['origin'],r['original'],r['dest']):r for r in db.execute('select * from bci_pending where pair=?',(p,))}
     observations={}
     previous={}
     now=time()
-    if observe_auto and row['bci_outlook_deletes']:
+    if observe_auto and (row['bci_outlook_deletes'] or row['d_delete']):
         previous={(r['origin'],r['original']):r for r in
                   db.execute('select * from bci_missing_originals where pair=?',(p,))}
     foreign=c.foreign_copy_ids(db,row,scans)
     recognized={s:{x[s+'_id'] for x in dbrows.values() if x[s+'_id']}|foreign[s] for s in SIDES}
     markers={s:{} for s in SIDES}
     awaiting={(r['dest'],r['marker']) for r in pending.values()}
-    for s,events in scans.items():
+    for s in SIDES:
+        events=scans[s]
         by_marker=defaultdict(list)
         for e in events.values():
             if e.marker and e.id not in foreign[s]:
@@ -349,8 +354,8 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
     skipped=Counter()
     approved={o['id']:o['title'] for o in remote['c'].workorders() if o.get('scheduledCrew')}
     similar={s:defaultdict(set) for s in SIDES}
-    for s,events in scans.items():
-        for e in events.values():
+    for s in SIDES:
+        for e in scans[s].values():
             if c.valid(e):
                 similar[s][c.coarse(e)].add(e.id)
 
@@ -362,7 +367,7 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
     def make(kind,source,dest,family,payload,src=None,target=None,**extra):
         return Op(kind,source,dest,family,payload,src,target,**extra)
 
-    candidates={**dbrows}
+    candidates={k:v for k,v in dbrows.items() if k[0] in SIDES}
     for s in sources:
         for e in scans[s].values():
             if not eligible(e) or e.id in recognized[s]:
@@ -627,6 +632,13 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
         if changed:
             todo.append(make('baseline','c','c',family,chosen,bc,guards=guards))
         ops.extend(todo)
+    if row['d']:
+        from . import fourth
+        exclusions.update(e.skip_reason or 'Unsupported or non-BCI booking type'
+                          for e in scans['d'].values() if not eligible(e) and e.id not in foreign['d'])
+        exclusions.update('Copy managed by another sync' for e in scans['d'].values() if e.id in foreign['d'])
+        ops.extend(fourth.plan(row,remote,scans,foreign,dbrows,pending,markers,previous,
+                               observations,now,observe_auto,hold))
     # Avoid cross-family duplicate writes on an identical target/time.
     projected=defaultdict(set)
     for op in ops:
@@ -670,7 +682,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                             delete_review=delete_review,show_relinks=not apply and not auto,observe_auto=apply and auto)
         limit=c.write_limit()
         info={
-            'fingerprint':c.digest([list(c.pair_rules(row)),row['origin_affixes'],row['bci_all_sources'],row['bci_outlook_deletes'],row['outlook_mirrors'],row['a_identity'],row['b_identity'],row['c_identity'],
+            'fingerprint':c.digest([list(c.pair_rules(row)),row['origin_affixes'],row['bci_all_sources'],row['bci_outlook_deletes'],row['outlook_mirrors'],row['d_identity'],row['d_delete'],row['a_identity'],row['b_identity'],row['c_identity'],
                 choices or {},sorted(delete_review),[op.signature() for op in ops]]),
             'total':len(ops),'writes':sum(op.kind in c.WRITE_KINDS for op in ops),
             'write_limit':limit,'preview_count':sum(o.kind not in ('baseline','close') for o in ops),
@@ -706,6 +718,10 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                         raise SyncError('A calendar event returned after deletion. Preview again.')
                 else:
                     require_same(changes.get(key,e),remote[s].get(e.id))
+            if op.absences:
+                from .fourth import still_absent
+                if not all(still_absent(remote,s,event_id) for s,event_id in op.absences):
+                    raise SyncError('A fourth-calendar deletion could no longer be confirmed. No further changes made.')
             if op.reviewed_absence:
                 confirmed=(remote['c'].deleted(op.reviewed_absence) if op.side=='c'
                            else remote[op.side].get(op.reviewed_absence) is None and not remote[op.side].mailbox_has(op.reviewed_absence))
@@ -752,6 +768,10 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                     db.execute(f'update bci_links set {crew_field}=? where pair=? and origin=? and original=?',
                                (c.digest(op.names),p,*op.family))
                 db.execute('delete from bci_pending where pair=? and origin=? and original=? and dest=?',(p,*op.family,op.dest_side))
+                if origin=='d':
+                    from .fourth import remember_versions
+                    remember_versions(db,p,op.family,{'d':op.source},only_new=True)
+                    remember_versions(db,p,op.family,{op.dest_side:result})
                 changes[op.dest_side,result.id]=result
             elif op.kind=='update':
                 target=changes.get((op.dest_side,op.target.id),op.target)
@@ -780,6 +800,9 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                     crew_field='crew_sig' if op.dest_side=='a' else 'b_crew_sig'
                     db.execute(f'update bci_links set {crew_field}=? where pair=? and origin=? and original=?',
                                ('' if op.busy_only else c.digest(op.names),p,*op.family))
+                if op.family[0]=='d':
+                    from .fourth import remember_versions
+                    remember_versions(db,p,op.family,{op.dest_side:result})
                 changes[op.dest_side,result.id]=result
             elif op.kind=='delete':
                 history.attempted(db,run_id)
@@ -792,6 +815,16 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                 db.execute('delete from bci_missing_originals where pair=? and origin=? and original=?',(p,*op.family))
             elif op.kind=='baseline':
                 fresh={s:changes.get((s,e.id),e) for s,e in op.guards}
+                if op.family[0]=='d':
+                    from .fourth import remember_versions
+                    remember_versions(db,p,op.family,fresh,only_new=True)
+                    remember_versions(db,p,op.family,{'d':fresh['d']})
+                    db.execute('update bci_links set d_sig=?,d_time=? where pair=? and origin=? and original=?',
+                               (c.sig(fresh['d']),c.digest(clock_values(fresh['d'].value)),p,*op.family))
+                    db.commit()
+                    history.applied(db,run_id,False)
+                    done+=1
+                    continue
                 db.execute('update bci_links set a_sig=?,c_sig=?,a_time=?,c_time=? where pair=? and origin=? and original=?',
                            (c.sig(fresh['a']),c.sig(fresh['c']),c.digest(clock_values(fresh['a'].value)),
                             c.digest(clock_values(fresh['c'].value)),p,*op.family))

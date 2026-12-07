@@ -71,6 +71,14 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 <option value="1" {% if initial.bci_outlook_deletes %}selected{% endif %}>Automatically remove unchanged copies</option>
 </select></label>
 <p class="muted dim">Automatic sync checks that the original is missing twice before removing unchanged managed copies of standalone appointments. Moves, changed copies, and work-order visits still require review. This setting does not delete the original.</p>
+{% if initial.d %}
+{{ source_title('d', initial.names.d, initial.affixes.d) }}
+<label>When a linked fourth-calendar appointment is deleted
+<select name="d_delete">
+<option value="0" {% if not initial.d_delete %}selected{% endif %}>Keep remaining appointments</option>
+<option value="1" {% if initial.d_delete %}selected{% endif %}>Remove the original and all unchanged linked copies</option>
+</select></label>
+{% endif %}
 {% endif %}
 <div class="row actions">
 {% if group %}
@@ -136,6 +144,21 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 {{ pair_fields(modes,copy_modes,p,p.c) }}
 <button class="ghost">Save settings</button>
 </form></details>
+{% if p.is_bci and p.bci_all_sources and not p.d and p.fourth_options %}
+<details class="pair-settings"><summary>Add a fourth Outlook calendar (send-only)</summary>
+<p class="muted dim">Appointments from the fourth calendar go to the other three. Their new events and edits do not travel back. Review who can see titles and locations before enabling.</p>
+<form method="post" action="{{ url_for('calendar_sync.add_fourth',p=p.id) }}">{{ token() }}
+<label>Fourth Outlook calendar<select name="d" required><option value="">Choose an Outlook calendar</option>
+{% for key,item in p.fourth_options.items() %}<option value="{{ key }}">{{ item.label|default(key) }}</option>{% endfor %}
+</select></label>
+{{ source_title('d','the fourth Outlook calendar',('','')) }}
+<label><input name="retire" type="checkbox" value="yes"> Retire overlapping two-calendar syncs and carry over their verified copies. Keep historical copies that did not originate on the fourth calendar.</label>
+<label><input name="delete_all" type="checkbox" value="yes"> After two checks, deleting a linked standalone appointment on any calendar removes the original and the unchanged copies. Original guest meetings and recurring events are protected.</label>
+<button class="ghost">Add send-only calendar</button></form>
+</details>
+{% elif p.d %}
+<p class="muted dim">{{ p.names.d }} sends appointments only.{% if p.d_delete %} Verified deletions of linked standalone appointments can remove them everywhere.{% endif %}</p>
+{% endif %}
 {% if not p.c and p.sync_mode=='both' and calendars %}
 <details class="pair-settings"><summary>Add a third calendar</summary>
 <p class="muted dim">Keeps existing links and run history. Automatic sync pauses until you review a new preview. Old matches without a confirmed original stay unchanged.</p>
@@ -235,6 +258,11 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 {% endif %}
 </article>
 {% endfor %}
+{% endif %}
+{% if archived %}
+<details><summary>Retired syncs</summary>
+<ul>{% for pair in archived %}<li>{{ pair.title }} · <a href="{{ url_for('calendar_sync.run_history',p=pair.id) }}">Run history</a></li>{% endfor %}</ul>
+</details>
 {% endif %}
 </main>
 </body>

@@ -44,10 +44,14 @@ RULE_COLUMNS={
              'origin_affixes':"text not null default '{}'",
              'bci_all_sources':"integer not null default 0",
              'bci_outlook_deletes':"integer not null default 0",
-             'outlook_mirrors':"integer not null default 0"},
+             'outlook_mirrors':"integer not null default 0",
+             'd':"text not null default ''",'d_identity':"text not null default ''",
+             'd_delete':"integer not null default 0",'archived':"integer not null default 0"},
     'bci_links':{'b_time':"text not null default ''",
                  'b_detailed':"integer not null default 0",
-                 'b_crew_sig':"text not null default ''"},
+                 'b_crew_sig':"text not null default ''",
+                 'd_id':"text",'d_sig':"text not null default ''",'d_time':"text not null default ''",
+                 'd_versions':"text not null default '{}'"},
     'links':{'decorated_side':"text not null default ''",'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",
              'copy_side':"text not null default ''",'busy_only':'integer not null default 0'},
     'pending':{'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",'busy_only':'integer not null default 0'},
@@ -92,7 +96,7 @@ def origin_affixes(form, sides, previous='{}'):
 def source_affixes(row):
     fallback=(row['title_prefix'],row['title_suffix'])
     overrides=json.loads(row['origin_affixes'])
-    return {side:tuple(overrides.get(side,fallback)) for side in 'abc'}
+    return {side:tuple(overrides.get(side,fallback)) for side in 'abcd'}
 
 def pair_rules(pair):
     return (pair['sync_mode'],pair['title_prefix'],pair['title_suffix'],pair['a_copy_policy'],pair['b_copy_policy'])
@@ -108,7 +112,9 @@ def configure_pair(p,form):
     rule=rules_from_form(form)
     with exclusive(),db() as c:
         row=get_pair(c,p)
-        affixes=origin_affixes(form,'abc' if row['c'] else 'ab',row['origin_affixes'])
+        if row['archived']:
+            raise SyncError('This sync was retired when its calendar joined a group.')
+        affixes=origin_affixes(form,'abcd' if row['d'] else 'abc' if row['c'] else 'ab',row['origin_affixes'])
         # The new form edits sources individually. Preserve the old fallback
         # for a third calendar added later, and for older clients.
         if (any(side+'_title_prefix' in form or side+'_title_suffix' in form for side in 'abc')
@@ -208,7 +214,7 @@ def provider_for(key,public):
     return (BCI if profile['kind']=='bci' else PROVIDERS[profile['kind']])({**profile,'_credentials':secrets})
 
 def in_pair(c,key):
-    return bool(c.execute('select 1 from pairs where a=? or b=? or c=?',(key,key,key)).fetchone())
+    return bool(c.execute('select 1 from pairs where a=? or b=? or c=? or d=?',(key,key,key,key)).fetchone())
 
 def has_secrets(c):
     return c.execute('select 1 from connections where length(sealed)>0 union all select 1 from microsoft_accounts limit 1').fetchone() is not None
@@ -291,9 +297,9 @@ def exclusive():
 def assert_distinct_routes(db, ids, *, excluding=None):
     """Allow a common calendar, not two jobs syncing the same endpoints."""
     for row in db.execute('select * from pairs'):
-        if row['id']==excluding:
+        if row['id']==excluding or row['archived']:
             continue
-        members={row[s+'_identity'] for s in 'abc' if row[s]}
+        members={row[s+'_identity'] for s in 'abcd' if row[s]}
         if len(members.intersection(ids))>1:
             raise SyncError('Two of these calendars already sync together. Reuse one calendar with a different destination.')
 
@@ -307,10 +313,10 @@ def foreign_copy_ids(db,row,snapshots):
         return seen
     identities=tuple(by_identity)
     placeholders=','.join('?' for _ in identities)
-    terms=' or '.join(f'{s}_identity in ({placeholders})' for s in 'abc')
+    terms=' or '.join(f'{s}_identity in ({placeholders})' for s in 'abcd')
     for job in db.execute(f'select * from pairs where id!=? and ({terms})',
-                          (row['id'],*(identities*3))).fetchall():
-        for slot in 'abc':
+                          (row['id'],*(identities*4))).fetchall():
+        for slot in 'abcd':
             if not job[slot] or job[slot+'_identity'] not in by_identity:
                 continue
             side=by_identity[job[slot+'_identity']]
@@ -366,7 +372,7 @@ def get_pair(c,p):
     return x
 
 def clients(pair,config):
-    members={s:pair[s] for s in 'abc' if pair[s]}
+    members={s:pair[s] for s in 'abcd' if pair[s]}
     if any(n not in config or identity(config[n])!=pair[s+'_identity'] for s,n in members.items()):
         raise SyncError('A connection now points to a different calendar. No sync performed.')
     remote={s:provider_for(n,config[n]) for s,n in members.items()}
@@ -699,6 +705,10 @@ def adopt_bci_originals(pair_id,keys):
 def run(pair_id,*,apply=False,expected=None,auto=False,bci_choices=None,bci_deletes=()):
     with exclusive(),db() as c:
         pair=get_pair(c,pair_id)
+        if pair['archived']:
+            if auto:
+                return None
+            raise SyncError('This sync was retired when its calendar joined a group.')
         if auto and not pair['auto']:
             return None
         if pair['c']:

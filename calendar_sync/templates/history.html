@@ -41,8 +41,8 @@ ul{margin:8px 0;padding-left:22px}.time{white-space:nowrap}.nav{justify-content:
  <div class="scroller"><table>
  <thead><tr><th>Action</th><th>Event title</th><th>Outcome</th></tr></thead>
  <tbody>{% for e in run.entries %}
- <tr><td>{{ kinds.get(e.kind,e.kind) }}{% if e.side %}<br><small>{{ {'a':'First','b':'Second','c':'Third'}[e.side] }}{% if e.side != e.dest_side %} → {{ {'a':'first','b':'second','c':'third'}[e.dest_side|default('b' if e.side=='a' else 'a',true)] }}{% endif %}</small>{% endif %}</td>
- <td>{{ e.title or '—' }}{% if e.calendar %}<br><small>{{ {'a':'First calendar','b':'Second calendar','c':'Third calendar'}[e.calendar] }}</small>{% endif %}</td>
+ <tr><td>{{ kinds.get(e.kind,e.kind) }}{% if e.side %}<br><small>{{ {'a':'First','b':'Second','c':'Third','d':'Fourth'}[e.side] }}{% if e.side != e.dest_side %} → {{ {'a':'first','b':'second','c':'third','d':'fourth'}[e.dest_side|default('b' if e.side=='a' else 'a',true)] }}{% endif %}</small>{% endif %}</td>
+ <td>{{ e.title or '—' }}{% if e.calendar %}<br><small>{{ {'a':'First calendar','b':'Second calendar','c':'Third calendar','d':'Fourth calendar'}[e.calendar] }}</small>{% endif %}</td>
  <td>{% if e.reason %}{{ e.reason }}{% elif loop.index<=run.applied_show %}Completed{% elif run.state=='running' %}Pending{% else %}Not confirmed{% endif %}</td></tr>
  {% endfor %}</tbody></table></div>
  <p class="muted"><small>Counts include all items; very large runs show a limited sample of individual events.</small></p>

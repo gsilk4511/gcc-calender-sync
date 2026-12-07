@@ -485,6 +485,105 @@ class TestBCI(unittest.TestCase):
         self.assertEqual(self.busy.events['source'].marker,'old-copy')
         self.assertEqual(len(self.busy.events),2)
 
+    def enable_fourth(self,retire=False,delete=True):
+        from calendar_sync import fourth
+        self.enable_outlook_second()
+        self.config['fourth']={**self.config['first'],'calendar_id':'fourth'}
+        self.remote['d']=Dispatch()
+        fourth.attach(self.p,'fourth',{'d_title_prefix':'[Fourth] ','retire':'yes' if retire else '',
+                                       'delete_all':'yes' if delete else ''})
+        return self.remote['d']
+
+    def test_fourth_outlook_sends_to_all_three_and_never_receives(self):
+        extra=self.enable_fourth()
+        extra.set('sender-native',appointment('Fourth original'))
+        self.bci.seed('bci-native',appointment('BCI original',2))
+        preview=core.run(self.p)
+        copies=[e for e in preview['entries'] if e['side']=='d']
+        self.assertEqual({e['dest_side'] for e in copies},{'a','b','c'})
+        self.sync();self.sync()
+        self.assertEqual(set(extra.events),{'sender-native'})
+        self.assertFalse(extra.writes)
+        self.assertEqual({e.value['title'] for e in self.bci.events.values()},{'Fourth original','BCI original'})
+        self.assertIn('[Fourth] Fourth original',{e.value['title'] for e in self.dispatch.events.values()})
+        self.assertIn('[Fourth] Fourth original',{e.value['title'] for e in self.busy.events.values()})
+        extra.set('sender-native',appointment('Fourth rescheduled',4))
+        self.assertEqual(self.sync()['writes'],3)
+        self.assertEqual(self.sync()['writes'],0)
+        self.assertIn('Fourth rescheduled',{e.value['title'] for e in self.bci.events.values()})
+        copy=next(e for e in self.dispatch.events.values() if e.value['title']=='[Fourth] Fourth rescheduled')
+        self.dispatch.set(copy.id,appointment('Edited destination',4),marker=copy.marker)
+        self.assertEqual(self.sync()['writes'],0)
+        self.assertEqual(extra.get('sender-native').value['title'],'Fourth rescheduled')
+
+    def test_fourth_deletion_on_any_calendar_removes_linked_copies_after_two_checks(self):
+        extra=self.enable_fourth()
+        for i,side in enumerate('abcd'):
+            extra.set('original-'+side,appointment('Delete from '+side,i))
+        self.sync()
+        for side in 'abcd':
+            api=self.remote[side]
+            e=next(e for e in api.events.values() if e.value['title'].endswith('Delete from '+side))
+            api.delete(e)
+        with core.db() as db:
+            db.execute('update pairs set auto=1 where id=?',(self.p,))
+        self.assertEqual(self.automatic_at(1000)['writes'],0)
+        self.assertEqual(self.automatic_at(1300)['writes'],12)
+        self.assertTrue(all(not api.events for api in self.remote.values()))
+
+    def test_fourth_move_or_protected_meeting_does_not_delete_the_original(self):
+        extra=self.enable_fourth()
+        extra.events['meeting']=Event('meeting',appointment('Fourth guest meeting'),'1',mirror_only=True)
+        extra.set('plain',appointment('Fourth original',2))
+        self.sync()
+        for e in list(self.dispatch.events.values()):
+            del self.dispatch.events[e.id]
+            if 'guest' not in e.value['title']:
+                self.dispatch.elsewhere.add(e.id)
+        with core.db() as db:
+            db.execute('update pairs set auto=1 where id=?',(self.p,))
+        self.assertEqual(self.automatic_at(1000)['writes'],0)
+        self.assertEqual(self.automatic_at(1300)['writes'],0)
+        self.assertEqual(set(extra.events),{'meeting','plain'})
+        self.assertEqual(len(self.bci.events),2)
+
+    def test_fourth_migrates_confirmed_old_pair_copy_without_duplicate(self):
+        from calendar_sync import fourth
+        self.enable_outlook_second()
+        self.config['fourth']={**self.config['first'],'calendar_id':'fourth'}
+        extra=self.remote['d']=Dispatch()
+        old=core.create_pair('fourth','first',self.config,{'a_title_prefix':'[Old] '})
+        extra.set('local-to-fourth',appointment('Owned by fourth'))
+        self.dispatch.set('local-to-first',appointment('Owned by first',2))
+        with patch.object(core,'clients',return_value={'a':extra,'b':self.dispatch}):
+            preview=core.run(old)
+            core.run(old,apply=True,expected=preview['fingerprint'])
+        self.assertEqual(len(self.dispatch.events),2)
+        with self.assertRaisesRegex(SyncError,'Confirm retirement'):
+            fourth.attach(self.p,'fourth',{})
+        fourth.attach(self.p,'fourth',{'retire':'yes','delete_all':'yes'})
+        with self.assertRaisesRegex(SyncError,'retired'):
+            core.run(old)
+        preview=core.run(self.p)
+        self.assertEqual({e['dest_side'] for e in preview['entries'] if e['side']=='d'},{'b','c'})
+        self.sync(); self.sync()
+        self.assertEqual(sum('Owned by fourth' in e.value['title'] for e in self.dispatch.events.values()),1)
+        self.assertEqual(set(e.value['title'] for e in self.bci.events.values()),{'Owned by fourth','Owned by first'})
+        self.assertEqual(len(extra.events),2)
+
+    def test_fourth_automatic_cleanup_preserves_version_edited_copy(self):
+        extra=self.enable_fourth()
+        extra.set('local',appointment('Versioned original'))
+        self.sync()
+        a=next(iter(self.dispatch.events.values()))
+        self.dispatch.set(a.id,a.value,marker=a.marker)  # Simulates an edit outside the synced fields.
+        del extra.events['local']
+        with core.db() as db:
+            db.execute('update pairs set auto=1 where id=?',(self.p,))
+        self.assertEqual(self.automatic_at(1000)['writes'],0)
+        self.assertEqual(self.automatic_at(1300)['writes'],0)
+        self.assertTrue(self.dispatch.events and self.bci.events)
+
     def test_native_syncro_appointment_with_foreign_outlook_token_syncs(self):
         self.enable_outlook_second()
         graph=Graph(self.config['second'])
@@ -704,6 +803,30 @@ class BCIWebTest(test_sync.WebTest):
         with core.db() as db:
             row=core.get_pair(db,1)
             self.assertEqual((row['bci_outlook_deletes'],row['auto'],row['armed']),(1,0,0))
+
+    def test_dashboard_adds_fourth_outlook_without_remote_writes(self):
+        import json
+        path=Path(os.environ['SYNC_CALENDARS_FILE'])
+        cfg=core.file_configuration()
+        cfg['second']={**cfg['first'],'calendar_id':'syncro'}
+        cfg['fourth']={**cfg['first'],'calendar_id':'new-source'}
+        path.write_text(json.dumps(cfg))
+        csrf=self.login()
+        self.client.post('/sync/pairs',data={'a':'first','b':'second','c':'third','csrf':csrf,
+                                            'bci_all_sources':'1'})
+        self.assertIn(b'Add a fourth Outlook calendar (send-only)',self.client.get('/sync/').data)
+        result=self.client.post('/sync/pairs/1/add-fourth',data={'d':'fourth','delete_all':'yes','csrf':csrf},
+                                follow_redirects=True)
+        self.assertIn(b'Fourth Outlook sender added. No calendars changed.',result.data)
+        self.assertEqual(self.client.get('/sync/pairs/1/history').status_code,200)
+        with core.db() as db:
+            row=core.get_pair(db,1)
+            self.assertEqual((row['d'],row['d_delete'],row['auto']),('fourth',1,0))
+        result=self.client.post('/sync/pairs/1/settings',data={'csrf':csrf,'bci_all_sources':'1','d_delete':'0'},
+                                follow_redirects=True)
+        self.assertIn(b'Sync settings saved.',result.data)
+        with core.db() as db:
+            self.assertEqual(core.get_pair(db,1)['d_delete'],0)
 
     def test_dashboard_relink_uses_fresh_review_and_confirmation(self):
         csrf=self.login()
