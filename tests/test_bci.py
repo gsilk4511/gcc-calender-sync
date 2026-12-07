@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from calendar_sync import core, bci_group, ui
 from calendar_sync.bci import BCI
-from calendar_sync.providers import Event, SyncError, merged_crew_body
+from calendar_sync.providers import Event, Graph, SyncError, merged_crew_body
 from test_busy import AvailabilityFake
 import test_sync
 from test_sync import appointment
@@ -22,10 +22,15 @@ class Dispatch(AvailabilityFake):
     def mailbox_has(self,id):
         return id in self.events or id in self.elsewhere
 
-    def update_dispatch(self,expected,value,names):
+    def create_dispatch(self,value,marker,names):
+        key=self.create(value,marker)
+        self.bodies[key]=merged_crew_body({},names)
+        return key
+
+    def update_dispatch(self,expected,value,names,*,busy_only=False):
         if names is not None:
-            self.bodies[expected.id]=merged_crew_body(self.bodies.get(expected.id,{}),names)
-        self.update(expected,value)
+            self.bodies[expected.id]=merged_crew_body(self.bodies.get(expected.id,{}),names,remove=busy_only)
+        self.update(expected,value,busy_only=busy_only)
 
     def delete(self,expected):
         assert self.get(expected.id)==expected
@@ -231,6 +236,77 @@ class TestBCI(unittest.TestCase):
         self.assertEqual(len(self.bci.events),0)
         self.assertEqual(len(self.dispatch.events),0)
 
+    def test_work_order_copy_strips_job_number_and_includes_crew_on_create(self):
+        core.configure_pair(self.p,{'bci_all_sources':'1'})
+        self.bci.seed('visit',appointment('26-273 : PARKING : WO5'),crew=('Alex Example','Terry Example'))
+        self.sync()
+        a=next(iter(self.dispatch.events.values()))
+        self.assertEqual(a.value['title'],'[BCI] PARKING : WO5')
+        self.assertIn('Crew: Alex Example, Terry Example',self.dispatch.bodies[a.id]['content'])
+        self.sync()
+        b=next(iter(self.busy.events.values()))
+        self.assertEqual(b.value['title'],'[BCI] PARKING : WO5')
+        self.assertIn('Crew: Alex Example, Terry Example',self.busy.bodies[b.id]['content'])
+        self.assertEqual(self.bci.events['visit'].value['title'],'26-273 : PARKING : WO5')
+        self.busy.bodies[b.id]['content']='Keep my notes.\n'+self.busy.bodies[b.id]['content']
+        self.bci.seed('visit',appointment('26-273 : PARKING : WO5'),crew=('New Crew',))
+        self.sync()
+        self.assertIn('Crew: New Crew',self.dispatch.bodies[a.id]['content'])
+        self.assertIn('Crew: New Crew',self.busy.bodies[b.id]['content'])
+        self.assertIn('Keep my notes.',self.busy.bodies[b.id]['content'])
+        core.configure_pair(self.p,{'bci_all_sources':'0'})
+        self.sync()
+        self.assertEqual(self.busy.get(b.id).value['title'],'[BCI] Busy')
+        self.assertNotIn('New Crew',self.busy.bodies[b.id]['content'])
+        self.assertIn('Keep my notes.',self.busy.bodies[b.id]['content'])
+
+    def test_standalone_title_with_number_is_not_stripped(self):
+        self.bci.seed('appointment',appointment('26-273 : Reference'),kind='appointment',crew=(),order='')
+        self.sync()
+        a=next(iter(self.dispatch.events.values()))
+        self.assertEqual(a.value['title'],'[BCI] 26-273 : Reference')
+        self.assertNotIn(a.id,self.dispatch.bodies)
+
+    def test_relink_held_copy_requires_unique_match_and_does_not_write_calendar(self):
+        core.configure_pair(self.p,{'bci_all_sources':'1'})
+        self.bci.seed('native',appointment('26-273 : PARKING : WO5'))
+        self.dispatch.set('orphan',appointment('[BCI] 26-273 : PARKING : WO5'),marker='old-copy')
+        preview=core.run(self.p)
+        self.assertEqual(len(preview['bci_relinks']),1)
+        item=preview['bci_relinks'][0]
+        self.assertEqual((item['origin'],item['dest']),('c','a'))
+        self.dispatch.set('orphan',appointment('[BCI] Changed'),marker='old-copy')
+        with self.assertRaisesRegex(SyncError,'no longer unique or current'):
+            core.relink_bci_pair(self.p,item['key'])
+        self.dispatch.set('orphan',appointment('[BCI] 26-273 : PARKING : WO5'),marker='old-copy')
+        item=core.run(self.p)['bci_relinks'][0]
+        core.relink_bci_pair(self.p,item['key'])
+        self.assertFalse(self.dispatch.writes)
+        self.assertFalse(self.busy.writes)
+        self.assertEqual(self.bci.created,0)
+        with core.db() as db:
+            link=db.execute("select * from bci_links where pair=?",(self.p,)).fetchone()
+            self.assertEqual((link['origin'],link['a_id'],link['c_id']),('c','orphan','native'))
+            self.assertEqual((core.get_pair(db,self.p)['auto'],core.get_pair(db,self.p)['armed']),(0,0))
+        self.sync()
+        self.assertEqual(self.dispatch.events['orphan'].value['title'],'[BCI] PARKING : WO5')
+        self.assertEqual(len(self.dispatch.events),1)
+
+    def test_relink_never_offers_ambiguous_private_or_pending_copies(self):
+        core.configure_pair(self.p,{'bci_all_sources':'1'})
+        self.bci.seed('native',appointment('Same name'))
+        self.busy.set('also_original',appointment('Same name'))
+        self.dispatch.set('orphan',appointment('[BCI] Same name'),marker='old')
+        # Same clean title and affix on either plausible original.
+        self.assertEqual(core.run(self.p)['bci_relinks'],[])
+        del self.busy.events['also_original']
+        self.dispatch.events['orphan']=Event('orphan',None,'1','old',skip_reason='Private or restricted event')
+        self.assertEqual(core.run(self.p)['bci_relinks'],[])
+        self.dispatch.set('orphan',appointment('[BCI] Same name'),marker='old')
+        with core.db() as db:
+            db.execute("insert into bci_pending values(?, 'c', 'native', 'a', 'old', 'intent')",(self.p,))
+        self.assertEqual(core.run(self.p)['bci_relinks'],[])
+
     def test_dispatch_and_bci_origins_get_different_labels_without_busy_leaks(self):
         core.configure_pair(self.p,{'a_title_prefix':'[Outlook] ','a_title_suffix':' (O)',
                                     'c_title_prefix':'[BCI] ','c_title_suffix':' (C)'})
@@ -320,6 +396,17 @@ class TestBCI(unittest.TestCase):
         self.assertEqual(plan['writes'],0)
         self.assertEqual(plan['held_count'],1)
 
+    def test_outlook_post_sets_generated_body_and_does_not_add_attendees(self):
+        api=Graph.__new__(Graph)
+        api.pref={}
+        api.base='https://graph.microsoft.com/v1.0/me/calendars/id'
+        with patch.object(api,'api',return_value=object()) as call, patch.object(api,'json',return_value={'id':'new'}):
+            self.assertEqual(api.create_dispatch(appointment('Work visit'),'test-key',('Assigned Tech',)),'new')
+        data=call.call_args.kwargs['json']
+        self.assertIn('[BCI Crew] Crew: Assigned Tech [/BCI Crew]',data['body']['content'])
+        self.assertNotIn('attendees',data)
+        self.assertEqual(data['transactionId'],'test-key')
+
     def test_crew_body_preserves_other_content_and_escapes_markup(self):
         test=merged_crew_body({'contentType':'html','content':'<html><body>Notes</body></html>'},['A <B>'])
         self.assertIn('Crew: A &lt;B&gt;',test['content'])
@@ -374,6 +461,27 @@ class BCIWebTest(test_sync.WebTest):
             row=core.get_pair(db,1)
             self.assertEqual((row['bci_all_sources'],row['auto'],row['armed']),(1,0,0))
             self.assertEqual(core.source_affixes(row)['b'],('[B] ',''))
+
+    def test_dashboard_relink_uses_fresh_review_and_confirmation(self):
+        csrf=self.login()
+        self.client.post('/sync/pairs',data={'a':'first','b':'second','c':'third','csrf':csrf,
+                                            'c_title_prefix':'[BCI] '})
+        a,b,bc=Dispatch(),Busy(),BCIStub()
+        bc.seed('native',appointment('Native'))
+        a.set('orphan',appointment('[BCI] Native'),marker='old')
+        with patch.object(core,'clients',return_value={'a':a,'b':b,'c':bc}):
+            self.client.post('/sync/pairs/1/preview',data={'csrf':csrf})
+            end=time.monotonic()+4
+            while ui.load_job(1).get('running') and time.monotonic()<end:
+                time.sleep(.01)
+            value=ui.load_job(1)['value']
+            self.assertIn(b'Review and link existing copies',self.client.get('/sync/').data)
+            fields={'csrf':csrf,'relink':value['bci_relinks'][0]['key'],'review':value['fingerprint']}
+            rejected=self.client.post('/sync/pairs/1/relink',data=fields,follow_redirects=True)
+            self.assertIn(b'confirm the individual appointment match',rejected.data)
+            accepted=self.client.post('/sync/pairs/1/relink',data={**fields,'confirm':'yes'},follow_redirects=True)
+            self.assertIn(b'Existing events linked without changing either calendar',accepted.data)
+            self.assertFalse(a.writes)
 
     def test_form_preview_rebuilds_plan_for_explicit_work_order_selection(self):
         csrf=self.login()

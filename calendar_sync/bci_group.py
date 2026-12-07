@@ -1,6 +1,7 @@
 """Dispatch ↔ BCI with a third calendar that receives Busy copies only."""
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+import re
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -24,6 +25,7 @@ create table if not exists bci_pending(
 MODE = 'BCI Ops ↔ Outlook dispatch, plus Busy-only visibility'
 ZONE = ZoneInfo('America/New_York')
 SIDES = 'abc'
+JOB_NUMBER = re.compile(r'^\d{2}-\d{3,}\s*(?::|·)\s*(?=\S)')
 
 
 def validate(rule, form, *, existing=0):
@@ -46,6 +48,9 @@ def eligible(e):
     start,end=(dt(e.value[k]).astimezone(ZONE) for k in ('start','end'))
     return start.date()==end.date() and not (start.second or end.second or start.microsecond or end.microsecond)
 
+
+def without_job_number(value):
+    return {**value,'title':JOB_NUMBER.sub('',value['title'],count=1)}
 
 def clock_values(v):
     return {k:v[k] for k in ('start','end','all_day')}
@@ -85,7 +90,96 @@ class Op:
                 self.prefix,self.suffix,self.busy_only)
 
 
-def plan(db,row,remote,*,choices=None,delete_review=()):
+def relink_candidates(row,scans,links,pending):
+    # Only offer one unmarked original that agrees on slot, location and title.
+    # Do not repair an event reserved by an unconfirmed provider write.
+    full=bool(row['bci_all_sources'])
+    sides=SIDES if full else 'ac'
+    affixes=c.source_affixes(row)
+    known={s:{r[s+'_id'] for r in links.values() if r[s+'_id']} for s in sides}
+    awaiting={(r['dest'],r['marker']) for r in pending.values()}
+    awaiting_families={(r['origin'],r['original']) for r in pending.values()}
+    marked_counts=Counter((s,e.marker) for s in sides for e in scans[s].values() if e.marker)
+    def slot(e):
+        return (e.value['start'],e.value['end'],e.value['location'])
+    originals=defaultdict(list)
+    for side in sides:
+        for e in scans[side].values():
+            if not eligible(e) or e.marker or (side,e.id) in awaiting_families:
+                continue
+            row_link=links.get((side,e.id))
+            if e.id in known[side] and (not row_link or row_link['closed']):
+                continue
+            originals[slot(e)].append((side,e,row_link))
+
+    found=[]
+    for dest in sides:
+        for copy in scans[dest].values():
+            if (not eligible(copy) or not copy.marker or copy.id in known[dest] or
+                    (dest,copy.marker) in awaiting or marked_counts[dest,copy.marker]!=1):
+                continue
+            matches=[]
+            for side,original,link in originals.get(slot(copy),()):
+                if dest==side or link and link[dest+'_id']:
+                    continue
+                # An Outlook work-order copy may still carry the old job number.
+                template=original.value
+                versions=[template]
+                if side=='c' and original.bci_kind=='visit':
+                    versions.append(without_job_number(template))
+                label=(link['title_prefix'],link['title_suffix']) if link else affixes[side]
+                allowed=[label] if link else list(dict.fromkeys((label,('',''))))
+                if dest=='c':
+                    allowed=[label]
+                for pre,suf in allowed:
+                    if any((v if dest=='c' else c.decorate(v,pre,suf))==copy.value for v in versions):
+                        matches.append((side,original,(pre,suf)))
+                        break
+            if len(matches)==1:
+                side,original,stamp=matches[0]
+                key=c.digest([row['id'],row['bci_all_sources'],side,dest,etag(original),etag(copy),stamp])
+                found.append((key,side,dest,original,copy,stamp))
+    # Multiple copies competing for the same slot remain held.
+    collisions=Counter((side,e.id,dest) for _,side,dest,e,_,_ in found)
+    return [r for r in found if collisions[r[1],r[3].id,r[2]]==1]
+
+
+def relink(db,row,remote,key):
+    p=row['id']
+    start,end=c.range_now()
+    scans={s:remote[s].snapshot(start,end) for s in SIDES}
+    links={(e['origin'],e['original']):e for e in db.execute('select * from bci_links where pair=?',(p,))}
+    pending={(r['origin'],r['original'],r['dest']):r for r in db.execute('select * from bci_pending where pair=?',(p,))}
+    candidate=next((r for r in relink_candidates(row,scans,links,pending) if r[0]==key),None)
+    if not candidate:
+        raise SyncError('That match is no longer unique or current. Review a fresh preview.')
+    _,origin,dest,source,copy,(pre,suf)=candidate
+    require_same(source,remote[origin].get(source.id))
+    require_same(copy,remote[dest].get(copy.id))
+    run_id=history.begin(db,p,'bci',False)
+    op=Op('record',origin,dest,(origin,source.id),copy.value,source,copy)
+    history.planned(db,run_id,[op],[],Counter(),Counter(),[])
+    try:
+        if (origin,source.id) not in links:
+            db.execute(f'insert into bci_links(pair,origin,original,{origin}_id,{origin}_sig,{origin}_time,'
+                       'title_prefix,title_suffix) values(?,?,?,?,?,?,?,?)',
+                       (p,origin,source.id,source.id,c.sig(source),c.digest(clock_values(source.value)),pre,suf))
+        db.execute(f'update bci_links set {dest}_id=?,{dest}_sig=?,{dest}_time=? where pair=? and origin=? and original=?',
+                   (copy.id,c.sig(copy),c.digest(clock_values(copy.value)),p,origin,source.id))
+        if dest=='b':
+            db.execute('update bci_links set b_detailed=1 where pair=? and origin=? and original=?',
+                       (p,origin,source.id))
+        db.execute('update pairs set auto=0,armed=0,status=? where id=?',
+                   ('Existing events linked. No calendars changed. Run a fresh preview.',p))
+        history.applied(db,run_id,False)
+        history.finish(db,run_id)
+    except Exception as error:
+        db.rollback()
+        history.finish(db,run_id,error)
+        raise
+
+
+def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
     p=row['id']
     choices=choices or {}
     delete_review=set(delete_review)
@@ -236,7 +330,15 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
         if not eligible(live[origin]):
             continue
         def detail(value,dest):
-            return value if dest in (origin,'c') else c.decorate(value,pre,suf)
+            if dest=='c':
+                return value
+            if bc and bc.bci_kind=='visit':
+                value=without_job_number(value)
+            return value if dest==origin else c.decorate(value,pre,suf)
+
+        def names_for(dest):
+            return bc.crew if (bc and bc.bci_kind=='visit' and dest in 'ab'
+                               and hasattr(remote[dest],'create_dispatch')) else None
 
         if not stored:
             source=live[origin]
@@ -276,7 +378,8 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
                                 guards=guards,marker=j['marker'],prefix=pre,suffix=suf))
             else:
                 ops.append(make('create',origin,dest,family,rendering,source,guards=guards,
-                                marker=journal['marker'] if journal else '',order_id=selected,prefix=pre,suffix=suf))
+                                marker=journal['marker'] if journal else '',order_id=selected,prefix=pre,suffix=suf,
+                                names=names_for(dest)))
             # Wait for the BCI/dispatch link before projecting a Busy block.
             continue
 
@@ -314,8 +417,10 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
         next_a=detail(chosen,'a')
         b_to_busy=not full
         next_b=c.busy_value(chosen,pre,suf) if b_to_busy else detail(chosen,'b')
-        crew=bc.crew if is_visit else None
+        crew=names_for('a')
+        b_crew=names_for('b') if not b_to_busy else None
         crew_change=crew is not None and c.digest(crew)!=stored['crew_sig']
+        b_crew_change=b_crew is not None and c.digest(b_crew)!=stored['b_crew_sig']
         todo=[]
         if bc.value!=chosen:
             side=next((s for s in external if s in edited),'a')
@@ -328,8 +433,10 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
             if not c.valid(b) or (not b_participates and c.sig(b)!=stored['b_sig']) or (
                     not b_was_detail and b.blocks_time is not True):
                 hold('The second calendar copy was independently changed. Review it before syncing.',bc)
-            elif b.value!=next_b or b_was_detail==b_to_busy:
-                todo.append(make('update','c','b',family,next_b,bc,b,guards=guards,busy_only=b_to_busy))
+            elif b.value!=next_b or b_was_detail==b_to_busy or b_crew_change:
+                # Clear the generated crew line if a detailed copy becomes Busy.
+                crew_arg=() if b_to_busy and stored['b_crew_sig'] else b_crew
+                todo.append(make('update','c','b',family,next_b,bc,b,guards=guards,busy_only=b_to_busy,names=crew_arg))
         elif ids['b']:
             hold('The second calendar copy is missing. No other calendar was deleted.',bc)
         else:
@@ -348,7 +455,7 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
                 hold('A matching event is already on the second calendar.',bc)
             else:
                 todo.append(make('create','c','b',family,next_b,bc,guards=guards,
-                                 marker=j['marker'] if j else '',busy_only=b_to_busy))
+                                 marker=j['marker'] if j else '',busy_only=b_to_busy,names=b_crew))
         if changed:
             todo.append(make('baseline','c','c',family,chosen,bc,guards=guards))
         ops.extend(todo)
@@ -361,7 +468,12 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
     if conflicts:
         hold('More than one booking would create the same destination copy. Those copies were held.')
         ops=[op for op in ops if op.family not in conflicts]
-    return ops,held,exclusions,skipped,options,reviewables,approved
+    repairs=[]
+    if show_relinks:
+        repairs=[dict(key=key,origin=origin,dest=dest,title=source.value['title'],copy_title=copy.value['title'],
+                      start=source.value['start']) for key,origin,dest,source,copy,_ in
+                 relink_candidates(row,scans,dbrows,pending)[:35]]
+    return ops,held,exclusions,skipped,options,reviewables,approved,repairs
 
 
 def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
@@ -370,8 +482,8 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
     p=row['id']
     run_id=history.begin(db,p,'bci',auto) if apply else None
     try:
-        ops,held,exclusions,skipped,options,reviewables,approved=plan(db,row,remote,choices=choices,
-                                                                  delete_review=delete_review)
+        ops,held,exclusions,skipped,options,reviewables,approved,repairs=plan(db,row,remote,choices=choices,
+                            delete_review=delete_review,show_relinks=not apply and not auto)
         limit=c.write_limit()
         info={
             'fingerprint':c.digest([list(c.pair_rules(row)),row['origin_affixes'],row['bci_all_sources'],row['a_identity'],row['b_identity'],row['c_identity'],
@@ -383,7 +495,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
             'entries':[{'op':op.kind,'side':op.side,'dest_side':op.dest_side,
                         'title':op.payload['title'],'start':op.payload['start']} for op in c.visible_operations(ops,limit)],
             'bci_choices':options[:100],'bci_delete_reviews':reviewables[:100],'bci_orders':approved,
-            'bci_approved_deletes':sorted(delete_review),
+            'bci_approved_deletes':sorted(delete_review),'bci_relinks':repairs,
         }
         if not apply:
             return info
@@ -425,9 +537,10 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                     history.attempted(db,run_id)
                     if op.dest_side=='c':
                         result=dest.create(op.payload,marker,order_id=op.order_id)
+                    elif op.names is not None and not op.busy_only:
+                        result=dest.get(dest.create_dispatch(op.payload,marker,op.names))
                     else:
-                        key=dest.create(op.payload,marker,busy_only=op.busy_only) if op.dest_side=='b' else dest.create(op.payload,marker)
-                        result=dest.get(key)
+                        result=dest.get(dest.create(op.payload,marker,busy_only=op.busy_only))
                 else:
                     result=dest.get(op.target.id)
                     require_same(op.target,result)
@@ -443,6 +556,10 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                 if op.dest_side in SIDES:
                     db.execute(f'update bci_links set {op.dest_side}_time=? where pair=? and origin=? and original=?',
                                (c.digest(clock_values(result.value)),p,*op.family))
+                if op.kind=='create' and op.names is not None and not op.busy_only:
+                    crew_field='crew_sig' if op.dest_side=='a' else 'b_crew_sig'
+                    db.execute(f'update bci_links set {crew_field}=? where pair=? and origin=? and original=?',
+                               (c.digest(op.names),p,*op.family))
                 db.execute('delete from bci_pending where pair=? and origin=? and original=? and dest=?',(p,*op.family,op.dest_side))
                 changes[op.dest_side,result.id]=result
             elif op.kind=='update':
@@ -451,7 +568,10 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                 if op.dest_side=='a':
                     dest.update_dispatch(target,op.payload,op.names)
                 elif op.dest_side=='b':
-                    dest.update(target,op.payload,busy_only=op.busy_only)
+                    if op.names is not None:
+                        dest.update_dispatch(target,op.payload,op.names,busy_only=op.busy_only)
+                    else:
+                        dest.update(target,op.payload,busy_only=op.busy_only)
                 else:
                     dest.update(target,op.payload)
                 result=dest.get(target.id)
@@ -465,9 +585,10 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                 if op.dest_side in SIDES:
                     db.execute(f'update bci_links set {op.dest_side}_time=? where pair=? and origin=? and original=?',
                                (c.digest(clock_values(result.value)),p,*op.family))
-                if op.dest_side=='a' and op.names is not None:
-                    db.execute('update bci_links set crew_sig=? where pair=? and origin=? and original=?',
-                               (c.digest(op.names),p,*op.family))
+                if op.dest_side in 'ab' and op.names is not None:
+                    crew_field='crew_sig' if op.dest_side=='a' else 'b_crew_sig'
+                    db.execute(f'update bci_links set {crew_field}=? where pair=? and origin=? and original=?',
+                               ('' if op.busy_only else c.digest(op.names),p,*op.family))
                 changes[op.dest_side,result.id]=result
             elif op.kind=='delete':
                 history.attempted(db,run_id)

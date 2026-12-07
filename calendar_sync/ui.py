@@ -390,6 +390,28 @@ def expand(p):
         flash(str(e))
     return redirect(url_for('calendar_sync.home'))
 
+@bp.post('/pairs/<int:p>/relink')
+def relink(p):
+    try:
+        key=request.form.get('relink','')
+        job=load_job(p)
+        value=job.get('value') or {}
+        if (request.form.get('confirm')!='yes' or not re.fullmatch(r'[0-9a-f]{64}',key)
+                or job.get('mode')!='preview' or job.get('running')
+                or time.monotonic()-job.get('finished',0)>LAST_PREVIEW
+                or not eq(request.form.get('review',''),value.get('fingerprint','-'))
+                or key not in {x['key'] for x in value.get('bci_relinks',())}):
+            raise SyncError('Open a fresh preview and confirm the individual appointment match.')
+        core.relink_bci_pair(p,key)
+        with LOCK:
+            if not JOBS.get(p,{}).get('running'):
+                JOBS.pop(p,None)
+        flash('Existing events linked without changing either calendar. Automatic sync is paused; run a fresh preview.')
+    except SyncError as e:
+        flash(str(e))
+    return redirect(url_for('calendar_sync.home'))
+
+
 @bp.post('/pairs/<int:p>/<any(preview,apply,enable,pause):action>')
 def pair_action(p,action):
     try:

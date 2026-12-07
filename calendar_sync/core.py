@@ -44,7 +44,8 @@ RULE_COLUMNS={
              'origin_affixes':"text not null default '{}'",
              'bci_all_sources':"integer not null default 0"},
     'bci_links':{'b_time':"text not null default ''",
-                 'b_detailed':"integer not null default 0"},
+                 'b_detailed':"integer not null default 0",
+                 'b_crew_sig':"text not null default ''"},
     'links':{'decorated_side':"text not null default ''",'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",
              'copy_side':"text not null default ''",'busy_only':'integer not null default 0'},
     'pending':{'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",'busy_only':'integer not null default 0'},
@@ -101,7 +102,8 @@ def configure_pair(p,form):
         affixes=origin_affixes(form,'abc' if row['c'] else 'ab',row['origin_affixes'])
         # The new form edits sources individually. Preserve the old fallback
         # for a third calendar added later, and for older clients.
-        if any(side+'_title_prefix' in form or side+'_title_suffix' in form for side in 'abc'):
+        if (any(side+'_title_prefix' in form or side+'_title_suffix' in form for side in 'abc')
+                or ('bci_all_sources' in form and 'title_prefix' not in form and 'title_suffix' not in form)):
             rule=(rule[0],row['title_prefix'],row['title_suffix'],*rule[3:])
         if row['c']:
             from . import groups
@@ -608,6 +610,18 @@ def save_link(c,p,s,x,y,stamp,copy_side,busy_only):
               (p,a.id,b.id,sig(a),sig(b),*stamp,copy_side,int(busy_only)))
     c.execute('delete from pending where pair=? and side=? and source=?',(p,s,x.id))
     c.commit()
+
+def relink_bci_pair(pair_id,key):
+    from . import bci_group
+    with exclusive(),db() as c:
+        row=get_pair(c,pair_id)
+        config=configuration()
+        if not row['c'] or config.get(row['c'],{}).get('kind')!='bci':
+            raise SyncError('Held appointment links are reviewed only in a BCI calendar group.')
+        if not bci_group.check_layout({s:config.get(row[s],{}) for s in 'abc'}):
+            raise SyncError('The BCI calendar group no longer has its required connections.')
+        bci_group.relink(c,row,clients(row,config),key)
+
 
 def run(pair_id,*,apply=False,expected=None,auto=False,bci_choices=None,bci_deletes=()):
     with exclusive(),db() as c:

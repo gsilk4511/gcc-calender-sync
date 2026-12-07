@@ -123,7 +123,7 @@ class OAuth(HTTP):
 CREW_START,CREW_END='[BCI Crew]','[/BCI Crew]'
 CREW_BLOCK=re.compile(r'\[BCI Crew\][^<>]*\[/BCI Crew\]',re.I)
 
-def merged_crew_body(body,names):
+def merged_crew_body(body,names,*,remove=False):
     mode=str(body.get('contentType','text')).lower()
     existing=str(body.get('content',''))
     names=[re.sub(r'[\x00-\x1f\x7f]',' ',str(n)).strip().replace('[','(').replace(']',')')[:120]
@@ -134,7 +134,9 @@ def merged_crew_body(body,names):
     if len(found)>1 or not found and (CREW_START.lower() in existing.lower() or CREW_END.lower() in existing.lower()):
         raise SyncError('The generated crew line was reformatted. Restore or remove that line before updating crew.')
     if found:
-        updated=existing[:found[0].start()]+block+existing[found[0].end():]
+        updated=existing[:found[0].start()]+('' if remove else block)+existing[found[0].end():]
+    elif remove:
+        updated=existing
     elif mode=='html':
         close=re.search(r'</body\s*>',existing,re.I)
         at=close.start() if close else len(existing)
@@ -230,10 +232,18 @@ class Graph(OAuth):
                   'timeZone':self.windows_zone if allday else 'UTC'} for k in ('start','end')}}
 
     def create(self, value, marker, *, busy_only=False):
-        data = self.payload(value)
+        return self._create(value,marker,busy_only=busy_only)
+
+    def create_dispatch(self,value,marker,names):
+        return self._create(value,marker,names=names)
+
+    def _create(self,value,marker,*,busy_only=False,names=None):
+        data=self.payload(value)
         if busy_only:
             data['showAs']='busy'
-        data['transactionId'] = marker
+        elif names is not None:
+            data['body']=merged_crew_body({},names)
+        data['transactionId']=marker
         r = self.api('POST',self.base+'/events',accepted=(201,),json=data,headers=self.pref)
         return self.json(r)['id']
 
@@ -257,7 +267,7 @@ class Graph(OAuth):
                           params={'$select':'id'},headers=self.pref)
         return response.status_code==200
 
-    def update_dispatch(self,expected,value,names):
+    def update_dispatch(self,expected,value,names,*,busy_only=False):
         fields=self.fields+',body'
         path=self.base+'/events/'+part(expected.id)
         raw=self.json(self.api('GET',path,params={'$select':fields},headers=self.pref))
@@ -267,7 +277,10 @@ class Graph(OAuth):
         if not version.startswith(('W/"','"')):
             raise SyncError('Outlook did not provide a version tag. No event body was overwritten.')
         data=self.payload(value)
-        if names is not None:
+        if busy_only:
+            data['showAs']='busy'
+            data['body']=merged_crew_body(raw.get('body') or {},(),remove=True)
+        elif names is not None:
             data['body']=merged_crew_body(raw.get('body') or {},names)
         self.api('PATCH',path,json=data,headers={**self.pref,'If-Match':version})
 
