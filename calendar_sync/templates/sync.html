@@ -82,6 +82,7 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 <button class="ghost">Save settings</button>
 </form></details>
 <div class="row">
+<a class="button ghost" href="{{ url_for('calendar_sync.run_history',p=p.id) }}">Run history</a>
 <form method="post" action="{{ url_for('calendar_sync.pair_action',p=p.id,action='preview') }}">{{ token() }}<button class="ghost">Preview changes</button></form>
 {% if p.auto %}
 <form method="post" action="{{ url_for('calendar_sync.pair_action',p=p.id,action='pause') }}">{{ token() }}<button class="ghost">Pause automatic sync</button></form>

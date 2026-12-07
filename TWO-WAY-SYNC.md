@@ -59,6 +59,12 @@ When you turn Busy-only on for an existing pair, the preview can propose masking
 
 Saving changed rules pauses automatic sync and invalidates prior previews. Review and apply a fresh preview, then re-enable the worker for that pair if desired. Existing pairs upgrade to their previous two-way behavior without a decoration. Keep the database volume, and if you run the separate worker, stop it before upgrading and redeploy both services on the same image.
 
+## Run history
+
+Open **Run history** on any calendar pair. The app retains the latest 100 manual or automatic apply attempts for that pair in the same persistent database. Read-only previews do not generate history rows. Each run shows the direction at the time, confirmed writes, held and skipped counts, and a limited list of event titles and reasons. Busy-only titles stay masked, and skipped private or unsupported events whose titles were never admitted by the sync engine appear only in reason counts. Names of eligible detailed events are stored locally, so protect the database and restrict dashboard access. Tokens, calendar event IDs, locations, and descriptions are not stored in history.
+
+A partial run may have already changed one calendar before an error. Compare **attempted** with **confirmed** and preview before retrying. If the app stopped mid-run, the next run of that pair marks the prior entry interrupted. History begins after the upgrade; previous runs are not backfilled.
+
 ## What will sync, and what won’t
 
 - **Syncs:** New and edited one-off appointments without attendees, including all-day dates, title, start/end and location. Each calendar may be in only one active configured pair, including paused pairs, to prevent loops. Keep the same connection IDs and preserve the SQLite volume across updates.

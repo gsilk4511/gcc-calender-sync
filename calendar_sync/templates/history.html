@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Run history · Calendar Sync</title>
+<style>
+:root{color-scheme:light;--navy:#142538;--text:#1c3247;--muted:#53687d;--line:#dce4eb;--blue:#155baa;--bg:#f3f7fb}
+*{box-sizing:border-box}body{background:var(--bg);font:16px/1.45 system-ui,sans-serif;color:var(--text);margin:0}
+header{background:var(--navy);color:white;padding:22px 5%;display:flex;align-items:center;justify-content:space-between;gap:12px}
+header a{color:white}main{max-width:1040px;padding:26px 18px;margin:auto}
+h1,h2,p{margin:0 0 12px}h1{font-size:24px}h2{font-size:18px}article,.notice{background:white;border:1px solid var(--line);padding:18px;margin-bottom:14px;border-radius:12px}
+.muted,small{color:var(--muted)}a{color:var(--blue)}.row{display:flex;gap:8px 14px;flex-wrap:wrap;align-items:center}.right{margin-left:auto}
+.pill{padding:3px 9px;background:#e8f1fa;border-radius:999px;font-size:13px}.completed{background:#e4f3eb}.partial,.failed,.interrupted{background:#fff0d8}
+.summary{margin:10px 0}.scroller{overflow:auto}
+table{border-collapse:collapse;width:100%;margin-top:10px}td,th{text-align:left;border-bottom:1px solid var(--line);padding:7px 8px;vertical-align:top}
+td:nth-child(1){min-width:105px}td{overflow-wrap:anywhere}details{margin-top:8px}summary{cursor:pointer;color:var(--blue)}
+ul{margin:8px 0;padding-left:22px}.time{white-space:nowrap}.nav{justify-content:space-between;margin:15px 2px}
+</style>
+</head>
+<body>
+<header><h1>Run history</h1><a href="{{ url_for('calendar_sync.home') }}">Back to sync pairs</a></header>
+<main>
+<h2>{{ names[0] }} ↔ {{ names[1] }}</h2>
+<p class="muted">Latest {{ limit }} manual and automatic apply attempts. Read-only previews aren’t logged.</p>
+{% set states={'running':'Running','completed':'Completed','partial':'Stopped after attempted writes','failed':'Failed','interrupted':'Interrupted'} %}
+{% set kinds={'create':'Copy','update':'Update','mask':'Make Busy-only','record':'Record link','held':'Held','skipped':'Skipped'} %}
+{% if not runs %}<p class="notice">No runs logged yet. Apply a preview to start the history.</p>{% endif %}
+{% for run in runs %}
+<article>
+ <div class="row"><strong class="time">{{ run.started_at[:10] }} {{ run.started_at[11:19] }} UTC</strong>
+ <span class="pill">{{ run.trigger|capitalize }}</span>
+ <span class="pill right {{ run.state }}">{{ states.get(run.state,run.state) }}</span></div>
+ <small>{{ modes.get(run.direction,run.direction) }}{% if run.finished_at %} · Ended {{ run.finished_at[:10] }} {{ run.finished_at[11:19] }} UTC{% endif %}</small>
+ <p class="summary"><strong>{{ run.writes }}</strong> confirmed writes · {{ run.attempted }} attempted{% if run.planned is not none %} · {{ run.applied }}/{{ run.planned }} operations completed · {{ run.held }} held · {{ run.skipped }} skipped{% endif %}</p>
+ {% if run.result %}<p>{{ run.result }}</p>{% endif %}
+ {% if run.reasons or run.entries %}
+ <details><summary>Event titles and reasons</summary>
+ {% if run.reasons %}<ul>{% for reason,count in run.reasons %}<li>{{ count }} · {{ reason }}</li>{% endfor %}</ul>{% endif %}
+ {% if run.entries %}
+ <div class="scroller"><table>
+ <thead><tr><th>Action</th><th>Event title</th><th>Outcome</th></tr></thead>
+ <tbody>{% for e in run.entries %}
+ <tr><td>{{ kinds.get(e.kind,e.kind) }}{% if e.side %}<br><small>{{ 'First → second' if e.side=='a' else 'Second → first' }}</small>{% endif %}</td>
+ <td>{{ e.title or '—' }}</td>
+ <td>{% if e.reason %}{{ e.reason }}{% elif loop.index<=run.applied_show %}Completed{% elif run.state=='running' %}Pending{% else %}Not confirmed{% endif %}</td></tr>
+ {% endfor %}</tbody></table></div>
+ <p class="muted"><small>Counts include all items; very large runs show a limited sample of individual events.</small></p>
+ {% endif %}
+ </details>
+ {% endif %}
+</article>
+{% endfor %}
+{% if page>1 or has_more %}<div class="row nav">
+{% if page>1 %}<a href="{{ url_for('calendar_sync.run_history',p=pair.id,page=page-1) }}">Newer runs</a>{% endif %}
+{% if has_more %}<a class="right" href="{{ url_for('calendar_sync.run_history',p=pair.id,page=page+1) }}">Older runs</a>{% endif %}
+</div>{% endif %}
+</main>
+</body></html>

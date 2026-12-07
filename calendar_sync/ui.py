@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from flask import (Blueprint, abort, current_app, flash, redirect, render_template,
                    request, session, url_for)
-from . import core, connections, microsoft
+from . import core, connections, microsoft, history
 from .providers import SyncError
 
 bp=Blueprint('calendar_sync',__name__,url_prefix='/sync',template_folder='templates')
@@ -338,6 +338,23 @@ def add():
     except SyncError as e:
         flash(str(e))
     return redirect(url_for('calendar_sync.home'))
+
+@bp.get('/pairs/<int:p>/history')
+def run_history(p):
+    page=max(1,min(4,request.args.get('page',1,type=int)))
+    with core.db() as c:
+        try:
+            pair=dict(core.get_pair(c,p))
+        except SyncError:
+            abort(404)
+        runs,has_more=history.read(c,p,page)
+    try:
+        config=core.configuration()
+    except SyncError:
+        config={}
+    names=[config.get(pair[k],{}).get('label',pair[k]) for k in ('a','b')]
+    return render_template('history.html',pair=pair,names=names,runs=runs,page=page,has_more=has_more,
+                           modes=core.MODES,limit=history.LIMIT)
 
 @bp.post('/pairs/<int:p>/settings')
 def pair_settings(p):

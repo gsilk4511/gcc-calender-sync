@@ -57,6 +57,7 @@ class Event:
     version: str = ''
     marker: str = ''
     blocks_time: bool | None = None
+    skip_reason: str = ''
 
 def normalized(title, start, end, *, all_day=False, location=''):
     if all_day:
@@ -161,12 +162,18 @@ class Graph(OAuth):
                 elif start.time() == end.time() == datetime.min.time():
                     start, end = start.date(), end.date()
                 else:
-                    return Event(x['id'], None, resource_version(x), x.get('transactionId') or '')
+                    return Event(x['id'], None, resource_version(x), x.get('transactionId') or '', skip_reason='Unsupported event times')
             value = normalized(x.get('subject'), start, end, all_day=x.get('isAllDay', False),
                                location=(x.get('location') or {}).get('displayName'))
         availability=x.get('showAs')
+        reason=('Private or restricted event' if x.get('sensitivity') in ('private','personal','confidential') else
+                'Cancelled event' if x.get('isCancelled') else
+                'Recurring event' if x.get('recurrence') or x.get('type') in ('seriesMaster','occurrence','exception') else
+                'Meeting or guest event' if x.get('attendees') or x.get('isOnlineMeeting') or x.get('isOrganizer') is False else
+                'Unsupported event or missing information')
         return Event(x['id'], value, resource_version(x), x.get('transactionId') or '',
-                     False if availability=='free' else True if availability in ('busy','oof','tentative','workingElsewhere') else None)
+                     False if availability=='free' else True if availability in ('busy','oof','tentative','workingElsewhere') else None,
+                     reason if value is None else '')
 
     def snapshot(self, start, end):
         url = self.base + '/calendarView'
@@ -244,7 +251,14 @@ class Google(OAuth):
             elif 'dateTime' in ss and 'dateTime' in ee:
                 value = normalized(x.get('summary'),dt(ss['dateTime']),dt(ee['dateTime']),location=x.get('location'))
         marker = x['id'][3:] if re.fullmatch(r'gcc[0-9a-f]{32}',x['id']) else ''
-        return Event(x['id'],value,resource_version(x),marker,x.get('transparency','opaque')!='transparent')
+        reason=('Private or restricted event' if x.get('visibility') in ('private','confidential') or x.get('privateCopy') else
+                'Cancelled event' if x.get('status')=='cancelled' else
+                'Recurring event' if x.get('recurrence') or x.get('recurringEventId') else
+                'Meeting or guest event' if any(x.get(k) for k in ('attendees','attendeesOmitted','conferenceData','hangoutLink'))
+                                          or (x.get('organizer') and x['organizer'].get('self') is False) else
+                'Unsupported event or missing information')
+        return Event(x['id'],value,resource_version(x),marker,x.get('transparency','opaque')!='transparent',
+                     reason if value is None else '')
 
     def snapshot(self, start, end):
         params={'timeMin':iso(start),'timeMax':iso(end),'singleEvents':'true','showDeleted':'false','maxResults':250}
@@ -343,8 +357,14 @@ class CalDAV(HTTP):
                     s=s if s.tzinfo else s.replace(tzinfo=self.zone)
                     e=e if e.tzinfo else e.replace(tzinfo=self.zone)
                 value=normalized(event.get('SUMMARY'),s,e,all_day=allday,location=event.get('LOCATION'))
+            reason=('Private or restricted event' if string(event.get('CLASS','PUBLIC')).upper()!='PUBLIC' else
+                    'Cancelled event' if string(event.get('STATUS')).upper()=='CANCELLED' else
+                    'Recurring event' if len(events)>1 or any(k in event for k in ('RRULE','RDATE','EXDATE','RECURRENCE-ID')) else
+                    'Meeting or guest event' if any(k in event for k in ('ATTENDEE','ORGANIZER','CONFERENCE')) else
+                    'Unsupported event or missing information')
             return Event(href,value,etag,m.group(1) if m else '',
-                         string(event.get('TRANSP','OPAQUE')).upper()!='TRANSPARENT'),cal,event
+                         string(event.get('TRANSP','OPAQUE')).upper()!='TRANSPARENT',
+                         reason if value is None else ''),cal,event
         except (ValueError,TypeError,KeyError):
             raise SyncError('CalDAV returned an unsupported calendar object. No changes applied to that object.') from None
 

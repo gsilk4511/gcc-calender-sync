@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime,timedelta,timezone
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import NamedTuple
 from uuid import uuid4
 
 from .providers import PROVIDERS, SyncError, require_same
-from . import connections
+from . import connections, history
 
 UTC=timezone.utc
 SCHEMA="""
@@ -220,7 +221,7 @@ def db():
     c=sqlite3.connect(path,timeout=10)
     c.row_factory=sqlite3.Row
     try:
-        c.executescript(SCHEMA)
+        c.executescript(SCHEMA+history.SCHEMA)
         migrate_rules(c)
         with c:
             yield c
@@ -333,17 +334,32 @@ def plan(c,p,remote,*,allow_new_links=True):
                 markers[side][e.marker]=e
     known={s:{item[s] for item in links} for s in 'ab'}
     recovered={'a':set(),'b':set()}
-    ops=[]; held=[]
+    ops=[]; held=[]; skipped=Counter(); skipped_examples=[]
+    exclusions=Counter(e.skip_reason or 'Unsupported event or missing information'
+                       for events in snapshots.values() for e in events.values() if not valid(e))
 
-    def hold(reason,event=None):
-        held.append({'reason':reason,'title':event.value['title'] if valid(event) else ''})
+    def history_title(event,mask=False):
+        if not valid(event):
+            return ''
+        if mask or busy_sources:
+            return busy_value(event.value,pre,post)['title']
+        return event.value['title']
+
+    def hold(reason,event=None,mask=False):
+        held.append({'reason':reason,'title':event.value['title'] if valid(event) else '',
+                     'history_title':history_title(event,mask)})
+
+    def skip(reason,event,mask=False):
+        skipped[reason]+=1
+        if len(skipped_examples)<35:
+            skipped_examples.append((reason,history_title(event,mask)))
 
     for item in links:
         a,b=[snapshots[s].get(item[s]) for s in 'ab']
         if a is None and b is None:
             continue
         if not valid(a) or not valid(b):
-            hold('A linked copy is outside the window, unavailable, deleted, or no longer eligible. Neither calendar was changed.',a if valid(a) else b)
+            hold('A linked copy is outside the window, unavailable, deleted, or no longer eligible. Neither calendar was changed.',a if valid(a) else b,mask=bool(item['busy_only']))
             continue
         changed={s:sig(e)!=item[s+'_sig'] for s,e in (('a',a),('b',b))}
         changed_a,changed_b=changed['a'],changed['b']
@@ -354,16 +370,16 @@ def plan(c,p,remote,*,allow_new_links=True):
         # A private placeholder is always derived from its original, never a source.
         if busy_link or (copy_side and other(copy_side) in busy_sources):
             if not copy_side:
-                hold('The Busy-only copy could not be identified. No calendar was changed.',a)
+                hold('The Busy-only copy could not be identified. No calendar was changed.',a,mask=True)
                 continue
             origin=other(copy_side)
             src,copy=(a,b) if origin=='a' else (b,a)
             if origin not in enabled:
                 if changed_a or changed_b:
-                    hold('This Busy-only placeholder cannot send edits back to the original.',copy)
+                    hold('This Busy-only placeholder cannot send edits back to the original.',copy,mask=True)
                 continue
             if src.blocks_time is False:
-                hold('The source is marked Free. Its existing copy was not changed or removed.',src)
+                hold('The source is marked Free. Its existing copy was not changed or removed.',src,mask=True)
                 continue
             pp,ss=stamp[1:] if busy_link else (pre,post)
             desired=busy_value(src.value,pp,ss)
@@ -372,7 +388,7 @@ def plan(c,p,remote,*,allow_new_links=True):
                 if changed_a or changed_b or not busy_link:
                     ops.append(Operation('record',origin,src,copy,None,copy.value,next_stamp,copy_side,True))
             elif changed[copy_side] or (busy_link and copy.blocks_time is not True):
-                hold('The destination was edited. Restore the expected Busy-only copy before syncing again.',copy)
+                hold('The destination was edited. Restore the expected Busy-only copy before syncing again.',copy,mask=True)
             elif changed[origin] or not busy_link:
                 ops.append(Operation('update' if busy_link else 'mask',origin,src,copy,None,desired,next_stamp,copy_side,True))
             continue
@@ -417,7 +433,7 @@ def plan(c,p,remote,*,allow_new_links=True):
                 ops.append(Operation('record',s,src,copy,marker,copy.value,(dest if oldpre or oldpost else '',oldpre,oldpost),dest,oldbusy))
                 known[s].add(key);known[dest].add(copy.id)
             else:
-                hold('A previously started copy needs review before retrying.',src)
+                hold('A previously started copy needs review before retrying.',src,mask=oldbusy)
 
     # Exact, unambiguous matches may be linked during a manual run. Linking
     # never renames an existing event or adds a decoration.
@@ -440,6 +456,11 @@ def plan(c,p,remote,*,allow_new_links=True):
             ops.append(Operation('record','a',a,b,None,b.value))
             known['a'].add(a.id);known['b'].add(b.id)
 
+    for side in sorted(set('ab')-enabled):
+        for e in snapshots[side].values():
+            if valid(e) and e.id not in known[side] and e.id not in recovered[side] and not e.marker:
+                skip('Sync direction does not include this calendar as a source',e)
+
     for side in sorted(enabled):
         dest=other(side)
         lookalikes={coarse(e) for e in snapshots[dest].values() if valid(e)}
@@ -457,6 +478,7 @@ def plan(c,p,remote,*,allow_new_links=True):
                 hold('A previous detailed copy was not confirmed. Review it before retrying under Busy-only.',e)
                 continue
             if busy and e.blocks_time is False:
+                skip('Free events do not create Busy-only blocks',e,mask=True)
                 continue
             pp,ss=(j['title_prefix'],j['title_suffix']) if j else (pre,post)
             target=(busy_value if busy else decorate)(e.value,pp,ss)
@@ -471,8 +493,7 @@ def plan(c,p,remote,*,allow_new_links=True):
                 continue
             ops.append(Operation('create',side,e,None,marker,target,(dest if pp or ss else '',pp,ss),dest,busy))
     ops.sort(key=lambda x:(x.kind,x.side,x.source.id))
-    excluded=sum(not valid(e) for v in snapshots.values() for e in v.values())
-    return ops,held,excluded
+    return ops,held,exclusions,skipped,skipped_examples
 
 def fingerprint(ops,rules):
     return digest([rules,[(op.kind,op.side,op.source.id,op.source.version,op.source.value,
@@ -483,7 +504,8 @@ def fingerprint(ops,rules):
 def summary(ops,held,excluded,rules):
     return {'fingerprint':fingerprint(ops,rules),'total':len(ops),'writes':sum(r.kind in ('create','update','mask') for r in ops),
             'entries':[{'op':r.kind,'side':r.side,'title':r.payload['title'],'start':r.payload['start']} for r in ops[:100]],
-            'held':held[:35],'held_count':len(held),'excluded':excluded}
+            'held':[{k:v for k,v in x.items() if k!='history_title'} for x in held[:35]],
+            'held_count':len(held),'excluded':excluded}
 
 def status(c,p,msg):
     c.execute('update pairs set last_run=?,status=? where id=?',(datetime.now(UTC).isoformat(timespec='seconds'),msg[:350],p))
@@ -503,12 +525,15 @@ def run(pair_id,*,apply=False,expected=None,auto=False):
         pair=get_pair(c,pair_id)
         if auto and not pair['auto']:
             return None
+        run_id=history.begin(c,pair_id,pair['sync_mode'],auto) if apply else None
         try:
             remote=clients(pair,configuration())
-            ops,held,excluded=plan(c,pair_id,remote,allow_new_links=not auto)
+            ops,held,exclusions,skipped,skipped_examples=plan(c,pair_id,remote,allow_new_links=not auto)
+            excluded=sum(exclusions.values())
             info=summary(ops,held,excluded,pair_rules(pair))
             if not apply:
                 return info
+            history.planned(c,run_id,ops,held,exclusions,skipped,skipped_examples)
             if not auto and info['fingerprint']!=expected:
                 raise SyncError('The plan changed since your preview. Review a new preview before syncing.')
             if apply and info['writes']>(25 if auto else 100):
@@ -523,9 +548,11 @@ def run(pair_id,*,apply=False,expected=None,auto=False):
                         c.execute('insert into pending(pair,side,source,marker,title_prefix,title_suffix,busy_only) values(?,?,?,?,?,?,?)',
                                   (pair_id,s,x.id,marker,*stamp[1:],int(busy_only)))
                         c.commit() # persist before doing a network write
+                    history.attempted(c,run_id)
                     key=dest.create(payload,marker,busy_only=busy_only) if busy_only else dest.create(payload,marker)
                     result=dest.get(key)
                 elif k in ('update','mask'):
+                    history.attempted(c,run_id)
                     if busy_only:
                         dest.update(y,payload,busy_only=True)
                     else:
@@ -537,12 +564,15 @@ def run(pair_id,*,apply=False,expected=None,auto=False):
                 if not valid(result) or result.value!=payload or (busy_only and (result if copy_side!=s else x).blocks_time is not True):
                     raise SyncError('Provider did not confirm the expected appointment after the operation. Review both calendars.')
                 save_link(c,pair_id,s,x,result,stamp,copy_side,busy_only)
+                history.applied(c,run_id,k!='record')
                 done+=1
             if not auto:
                 c.execute('update pairs set armed=1 where id=?',(pair_id,))
-            status(c,pair_id,f'{done} applied; {len(held)} held for review; {excluded} excluded.')
+            status(c,pair_id,f'{done} applied; {len(held)} held for review; {excluded+sum(skipped.values())} skipped.')
+            history.finish(c,run_id)
             return {**info,'applied':done}
-        except SyncError as e:
-            if apply:
-                status(c,pair_id,str(e))
+        except Exception as e:
+            if run_id is not None:
+                status(c,pair_id,history.failure(e))
+                history.finish(c,run_id,e)
             raise
