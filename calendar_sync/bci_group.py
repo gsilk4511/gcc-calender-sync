@@ -91,8 +91,7 @@ class Op:
 
 
 def relink_candidates(row,scans,links,pending):
-    # Only offer one unmarked original that agrees on slot, location and title.
-    # Do not repair an event reserved by an unconfirmed provider write.
+    # Only offer eligible, unmarked originals not reserved by pending writes.
     full=bool(row['bci_all_sources'])
     sides=SIDES if full else 'ac'
     affixes=c.source_affixes(row)
@@ -100,48 +99,71 @@ def relink_candidates(row,scans,links,pending):
     awaiting={(r['dest'],r['marker']) for r in pending.values()}
     awaiting_families={(r['origin'],r['original']) for r in pending.values()}
     marked_counts=Counter((s,e.marker) for s in sides for e in scans[s].values() if e.marker)
-    def slot(e):
-        return (e.value['start'],e.value['end'],e.value['location'])
+
+    def day(e):
+        return dt(e.value['start']).astimezone(ZONE).date()
+
+    def title(value):
+        return ' '.join(value['title'].split()).casefold()
+
     originals=defaultdict(list)
     for side in sides:
         for e in scans[side].values():
             if not eligible(e) or e.marker or (side,e.id) in awaiting_families:
                 continue
-            row_link=links.get((side,e.id))
-            if e.id in known[side] and (not row_link or row_link['closed']):
+            link=links.get((side,e.id))
+            if e.id in known[side] and (not link or link['closed'] or link[side+'_id']!=e.id):
                 continue
-            originals[slot(e)].append((side,e,row_link))
+            originals[day(e)].append((side,e,link))
 
-    found=[]
+    exact,manual,unmatched=[],[],[]
+    copies=[]
     for dest in sides:
         for copy in scans[dest].values():
             if (not eligible(copy) or not copy.marker or copy.id in known[dest] or
                     (dest,copy.marker) in awaiting or marked_counts[dest,copy.marker]!=1):
                 continue
-            matches=[]
-            for side,original,link in originals.get(slot(copy),()):
+            copies.append((dest,copy))
+            matches,possible=[],[]
+            for side,original,link in originals.get(day(copy),()):
                 if dest==side or link and link[dest+'_id']:
                     continue
-                # An Outlook work-order copy may still carry the old job number.
-                template=original.value
-                versions=[template]
+                versions=[original.value]
                 if side=='c' and original.bci_kind=='visit':
-                    versions.append(without_job_number(template))
+                    versions.append(without_job_number(original.value))
                 label=(link['title_prefix'],link['title_suffix']) if link else affixes[side]
-                allowed=[label] if link else list(dict.fromkeys((label,('',''))))
-                if dest=='c':
-                    allowed=[label]
-                for pre,suf in allowed:
-                    if any((v if dest=='c' else c.decorate(v,pre,suf))==copy.value for v in versions):
-                        matches.append((side,original,(pre,suf)))
+                allowed=[label] if link or dest=='c' else list(dict.fromkeys((label,('',''))))
+                for stamp in allowed:
+                    forms=[v if dest=='c' else c.decorate(v,*stamp) for v in versions]
+                    if copy.value in forms:
+                        matches.append((side,original,stamp))
                         break
-            if len(matches)==1:
-                side,original,stamp=matches[0]
+                    # Show changed time/location/formatting for a human to compare.
+                    # Keep generic Busy placeholders and work-order copies on the
+                    # BCI side out of fuzzy matching.
+                    if (title(copy.value) not in ('','busy') and title(original.value) not in ('','busy')
+                            and not (dest=='c' and copy.bci_kind=='visit')
+                            and (dest=='c' or c.undecorate(copy.value,*stamp) is not None)
+                            and any(title(v)==title(copy.value) for v in forms)):
+                        possible.append((side,original,stamp))
+                        break
+            selection=matches if len(matches)==1 and not possible else matches+possible
+            if len(selection)>8:
+                continue
+            out=exact if len(matches)==1 and not possible else manual
+            for side,original,stamp in selection:
                 key=c.digest([row['id'],row['bci_all_sources'],side,dest,etag(original),etag(copy),stamp])
-                found.append((key,side,dest,original,copy,stamp))
-    # Multiple copies competing for the same slot remain held.
-    collisions=Counter((side,e.id,dest) for _,side,dest,e,_,_ in found)
-    return [r for r in found if collisions[r[1],r[3].id,r[2]]==1]
+                out.append((key,side,dest,original,copy,stamp))
+    # Competing marked copies for the same original/destination stay held.
+    claims=defaultdict(set)
+    for _,side,dest,original,copy,_ in exact+manual:
+        claims[side,original.id,dest].add(copy.id)
+    def unclaimed(r):
+        return len(claims[r[1],r[3].id,r[2]])==1
+    exact,manual=([r for r in group if unclaimed(r)] for group in (exact,manual))
+    offered={(r[2],r[4].id) for r in exact+manual}
+    unmatched=[(dest,copy) for dest,copy in copies if (dest,copy.id) not in offered]
+    return exact,manual,unmatched
 
 
 def relink(db,row,remote,key):
@@ -150,7 +172,8 @@ def relink(db,row,remote,key):
     scans={s:remote[s].snapshot(start,end) for s in SIDES}
     links={(e['origin'],e['original']):e for e in db.execute('select * from bci_links where pair=?',(p,))}
     pending={(r['origin'],r['original'],r['dest']):r for r in db.execute('select * from bci_pending where pair=?',(p,))}
-    candidate=next((r for r in relink_candidates(row,scans,links,pending) if r[0]==key),None)
+    exact,manual,_=relink_candidates(row,scans,links,pending)
+    candidate=next((r for r in exact+manual if r[0]==key),None)
     if not candidate:
         raise SyncError('That match is no longer unique or current. Review a fresh preview.')
     _,origin,dest,source,copy,(pre,suf)=candidate
@@ -468,12 +491,22 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
     if conflicts:
         hold('More than one booking would create the same destination copy. Those copies were held.')
         ops=[op for op in ops if op.family not in conflicts]
-    repairs=[]
+    repairs,manual_repairs,unmatched_repairs=[],[],[]
     if show_relinks:
-        repairs=[dict(key=key,origin=origin,dest=dest,title=source.value['title'],copy_title=copy.value['title'],
-                      start=source.value['start']) for key,origin,dest,source,copy,_ in
-                 relink_candidates(row,scans,dbrows,pending)[:35]]
-    return ops,held,exclusions,skipped,options,reviewables,approved,repairs
+        exact,manual,unmatched=relink_candidates(row,scans,dbrows,pending)
+        def review_row(key,origin,dest,source,copy,_):
+            return dict(key=key,origin=origin,dest=dest,title=source.value['title'],
+                        copy_title=copy.value['title'],start=source.value['start'],
+                        end=source.value['end'],location=source.value['location'],
+                        copy_start=copy.value['start'],copy_end=copy.value['end'],
+                        copy_location=copy.value['location'])
+        repairs=[review_row(*r) for r in exact[:35]]
+        manual_groups=defaultdict(list)
+        for r in manual:
+            manual_groups[r[2],r[4].id].append(review_row(*r))
+        manual_repairs=list(manual_groups.values())[:35]
+        unmatched_repairs=[dict(dest=s,title=e.value['title'],start=e.value['start']) for s,e in unmatched[:35]]
+    return ops,held,exclusions,skipped,options,reviewables,approved,repairs,manual_repairs,unmatched_repairs
 
 
 def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
@@ -482,7 +515,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
     p=row['id']
     run_id=history.begin(db,p,'bci',auto) if apply else None
     try:
-        ops,held,exclusions,skipped,options,reviewables,approved,repairs=plan(db,row,remote,choices=choices,
+        ops,held,exclusions,skipped,options,reviewables,approved,repairs,manual_repairs,unmatched_repairs=plan(db,row,remote,choices=choices,
                             delete_review=delete_review,show_relinks=not apply and not auto)
         limit=c.write_limit()
         info={
@@ -496,6 +529,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                         'title':op.payload['title'],'start':op.payload['start']} for op in c.visible_operations(ops,limit)],
             'bci_choices':options[:100],'bci_delete_reviews':reviewables[:100],'bci_orders':approved,
             'bci_approved_deletes':sorted(delete_review),'bci_relinks':repairs,
+            'bci_manual_relinks':manual_repairs,'bci_unmatched_relinks':unmatched_repairs,
         }
         if not apply:
             return info

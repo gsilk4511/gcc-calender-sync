@@ -396,11 +396,12 @@ def relink(p):
         key=request.form.get('relink','')
         job=load_job(p)
         value=job.get('value') or {}
+        offers=value.get('bci_relinks',[])+[r for g in value.get('bci_manual_relinks',()) for r in g]
         if (request.form.get('confirm')!='yes' or not re.fullmatch(r'[0-9a-f]{64}',key)
                 or job.get('mode')!='preview' or job.get('running')
                 or time.monotonic()-job.get('finished',0)>LAST_PREVIEW
                 or not eq(request.form.get('review',''),value.get('fingerprint','-'))
-                or key not in {x['key'] for x in value.get('bci_relinks',())}):
+                or key not in {x['key'] for x in offers}):
             raise SyncError('Open a fresh preview and confirm the individual appointment match.')
         core.relink_bci_pair(p,key)
         with LOCK:

@@ -153,9 +153,9 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 {% elif value.preview_count > value.entries|length %}<p class="dim muted">All calendar writes are shown. Some link-only records are omitted.</p>{% endif %}
 {% if value.held %}<details><summary>Items needing review</summary><ul>
 {% for e in value.held %}<li>{{ (e.title ~ ': ') if e.title else '' }}{{ e.reason }}</li>{% endfor %}</ul></details>{% endif %}
-{% if p.fresh and value.bci_relinks %}
+{% if p.fresh and (value.bci_relinks or value.bci_manual_relinks or value.bci_unmatched_relinks) %}
 <details class="pair-settings"><summary>Review and link existing copies</summary>
-<p class="dim muted">Link only when these are the same appointment. This saves the link without writing to either calendar. Conflicts without a unique match stay held.</p>
+<p class="dim muted">Link only when these are the same appointment. This saves the link without writing to either calendar. Automatic sync pauses after linking. Preview again before making any calendar changes.</p>
 {% for e in value.bci_relinks %}
 <form method="post" action="{{ url_for('calendar_sync.relink',p=p.id) }}">{{ token() }}
 <input type="hidden" name="review" value="{{ value.fingerprint }}"><input type="hidden" name="relink" value="{{ e.key }}">
@@ -164,6 +164,25 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 <button class="ghost">Link these existing events</button>
 </form>
 {% endfor %}
+{% for group in value.bci_manual_relinks %}
+{% set copy=group[0] %}
+<form method="post" action="{{ url_for('calendar_sync.relink',p=p.id) }}">{{ token() }}
+<input type="hidden" name="review" value="{{ value.fingerprint }}">
+<p><strong>Held copy in {{ p.names[copy.dest] }}:</strong> {{ copy.copy_title }}<br>
+<small>{{ copy.copy_start }} to {{ copy.copy_end }}{% if copy.copy_location %} · {{ copy.copy_location }}{% endif %}</small></p>
+<label>Choose the original appointment
+<select name="relink" required>
+<option value="">Select an original</option>
+{% for e in group %}<option value="{{ e.key }}">{{ p.names[e.origin] }}: {{ e.title }} · {{ e.start }} to {{ e.end }}{% if e.location %} · {{ e.location }}{% endif %}</option>{% endfor %}
+</select></label>
+<label class="dim"><input name="confirm" type="checkbox" value="yes" required> These are the same appointment</label>
+<button class="ghost">Link these existing events</button>
+</form>
+{% endfor %}
+{% if value.bci_unmatched_relinks %}
+<p class="dim muted">These copies still have no safe original to select. Check that the original is eligible, in this sync group and window, and has the same title and date. Leave unrelated copies held.</p>
+<ul>{% for e in value.bci_unmatched_relinks %}<li>{{ p.names[e.dest] }}: {{ e.title }} · {{ e.start }}</li>{% endfor %}</ul>
+{% endif %}
 </details>
 {% endif %}
 {% if p.fresh and p.is_bci and ((value.bci_choices and value.bci_orders) or value.bci_delete_reviews) %}

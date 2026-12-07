@@ -307,6 +307,40 @@ class TestBCI(unittest.TestCase):
             db.execute("insert into bci_pending values(?, 'c', 'native', 'a', 'old', 'intent')",(self.p,))
         self.assertEqual(core.run(self.p)['bci_relinks'],[])
 
+    def test_manual_relink_previews_changed_time_and_location_without_writes(self):
+        core.configure_pair(self.p,{'bci_all_sources':'1'})
+        self.bci.seed('native',appointment('26-273 : Parking : WO5'))
+        self.dispatch.set('orphan',{**appointment('[BCI] Parking : WO5',1),'location':'Yard'},marker='old')
+        preview=core.run(self.p)
+        self.assertFalse(preview['bci_relinks'])
+        option,=preview['bci_manual_relinks'][0]
+        self.assertEqual((option['origin'],option['dest']),('c','a'))
+        self.assertNotEqual(option['start'],option['copy_start'])
+        self.assertEqual((option['location'],option['copy_location']),('Main office','Yard'))
+        self.dispatch.set('orphan',appointment('[BCI] Parking : WO5',2),marker='old')
+        with self.assertRaisesRegex(SyncError,'no longer unique or current'):
+            core.relink_bci_pair(self.p,option['key'])
+        option=core.run(self.p)['bci_manual_relinks'][0][0]
+        core.relink_bci_pair(self.p,option['key'])
+        self.assertFalse(self.dispatch.writes)
+        self.assertFalse(self.busy.writes)
+        self.assertEqual(self.bci.created,0)
+        after=core.run(self.p)
+        self.assertFalse(after['bci_manual_relinks'])
+        self.assertFalse(any(e['op']=='create' and e['dest_side']=='a' for e in after['entries']))
+
+    def test_manual_relink_offers_explicit_choices_but_not_competing_copies(self):
+        core.configure_pair(self.p,{'bci_all_sources':'1'})
+        self.bci.seed('native',appointment('Parking'))
+        self.bci.seed('second',appointment('Parking',1))
+        self.dispatch.set('orphan',appointment('[BCI] Parking',2),marker='old')
+        choices,=core.run(self.p)['bci_manual_relinks']
+        self.assertEqual(len(choices),2)
+        self.dispatch.set('other_copy',appointment('[BCI] Parking',3),marker='different-old-copy')
+        preview=core.run(self.p)
+        self.assertFalse(preview['bci_manual_relinks'])
+        self.assertEqual(len(preview['bci_unmatched_relinks']),2)
+
     def test_dispatch_and_bci_origins_get_different_labels_without_busy_leaks(self):
         core.configure_pair(self.p,{'a_title_prefix':'[Outlook] ','a_title_suffix':' (O)',
                                     'c_title_prefix':'[BCI] ','c_title_suffix':' (C)'})
@@ -481,6 +515,26 @@ class BCIWebTest(test_sync.WebTest):
             self.assertIn(b'confirm the individual appointment match',rejected.data)
             accepted=self.client.post('/sync/pairs/1/relink',data={**fields,'confirm':'yes'},follow_redirects=True)
             self.assertIn(b'Existing events linked without changing either calendar',accepted.data)
+            self.assertFalse(a.writes)
+
+    def test_dashboard_accepts_a_manually_selected_original(self):
+        csrf=self.login()
+        self.client.post('/sync/pairs',data={'a':'first','b':'second','c':'third','csrf':csrf,
+                                            'c_title_prefix':'[BCI] '})
+        a,b,bc=Dispatch(),Busy(),BCIStub()
+        bc.seed('native',appointment('Native'))
+        a.set('orphan',appointment('[BCI] Native',1),marker='old')
+        with patch.object(core,'clients',return_value={'a':a,'b':b,'c':bc}):
+            self.client.post('/sync/pairs/1/preview',data={'csrf':csrf})
+            end=time.monotonic()+4
+            while ui.load_job(1).get('running') and time.monotonic()<end:
+                time.sleep(.01)
+            value=ui.load_job(1)['value']
+            self.assertIn(b'Choose the original appointment',self.client.get('/sync/').data)
+            fields={'csrf':csrf,'relink':value['bci_manual_relinks'][0][0]['key'],
+                    'review':value['fingerprint'],'confirm':'yes'}
+            result=self.client.post('/sync/pairs/1/relink',data=fields,follow_redirects=True)
+            self.assertIn(b'Existing events linked without changing either calendar',result.data)
             self.assertFalse(a.writes)
 
     def test_form_preview_rebuilds_plan_for_explicit_work_order_selection(self):
