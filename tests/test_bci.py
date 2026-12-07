@@ -236,6 +236,75 @@ class TestBCI(unittest.TestCase):
         self.assertEqual(len(self.bci.events),0)
         self.assertEqual(len(self.dispatch.events),0)
 
+    def ready_for_auto_outlook_deletion(self, origin='b'):
+        core.configure_pair(self.p,{'bci_all_sources':'1','bci_outlook_deletes':'1'})
+        source=self.remote[origin]
+        original=appointment('Standalone original')
+        source.set('original',original)
+        self.sync(); self.sync()
+        with core.db() as db:
+            db.execute('update pairs set auto=1 where id=?',(self.p,))
+        return source,original
+
+    def automatic_at(self,stamp):
+        with patch.object(bci_group,'time',return_value=stamp):
+            return core.run(self.p,auto=True,apply=True)
+
+    def test_opted_in_outlook_source_deletion_is_automatic_after_two_checks(self):
+        source,_=self.ready_for_auto_outlook_deletion()
+        del source.events['original']
+        first=self.automatic_at(1000)
+        self.assertEqual(first['writes'],0)
+        self.assertTrue(any('second automatic check' in h['reason'] for h in first['held']))
+        self.assertEqual(self.automatic_at(1020)['writes'],0)
+        self.assertEqual(self.automatic_at(1300)['writes'],2)
+        self.assertFalse(self.dispatch.events or self.bci.events)
+        self.assertEqual(self.automatic_at(1600)['writes'],0)
+        with core.db() as db:
+            self.assertIsNone(db.execute('select 1 from bci_missing_originals').fetchone())
+
+    def test_mailbox_move_resets_automatic_confirmation(self):
+        source,_=self.ready_for_auto_outlook_deletion()
+        del source.events['original']
+        self.assertEqual(self.automatic_at(1000)['writes'],0)
+        source.elsewhere.add('original')
+        self.assertEqual(self.automatic_at(1300)['writes'],0)
+        source.elsewhere.clear()
+        self.assertEqual(self.automatic_at(1600)['writes'],0)
+        self.assertEqual(self.automatic_at(1900)['writes'],2)
+
+    def test_changed_copy_is_not_deleted_even_after_two_checks(self):
+        source,_=self.ready_for_auto_outlook_deletion()
+        del source.events['original']
+        self.automatic_at(1000)
+        copy=next(iter(self.dispatch.events.values()))
+        self.dispatch.set(copy.id,{**copy.value,'location':'Different location'},marker=copy.marker)
+        self.assertEqual(self.automatic_at(1300)['writes'],0)
+        self.assertEqual(self.automatic_at(1600)['writes'],0)
+        self.assertTrue(self.dispatch.events and self.bci.events)
+
+    def test_deleting_outlook_copy_never_deletes_its_origins_automatically(self):
+        source,_=self.ready_for_auto_outlook_deletion()
+        del self.dispatch.events[next(iter(self.dispatch.events))]
+        self.assertEqual(self.automatic_at(1000)['writes'],0)
+        self.assertEqual(self.automatic_at(1300)['writes'],0)
+        self.assertIn('original',source.events)
+        self.assertTrue(self.bci.events)
+
+    def test_one_pass_outlook_original_deletion_requires_confirmation_for_work_order_visit(self):
+        core.configure_pair(self.p,{'bci_all_sources':'1','bci_outlook_deletes':'1'})
+        self.dispatch.set('original',appointment('Work visit'))
+        p=core.run(self.p)
+        key=p['bci_choices'][0]['key']
+        self.sync(bci_choices={key:'job1'}); self.sync()
+        with core.db() as db:
+            db.execute('update pairs set auto=1 where id=?',(self.p,))
+        del self.dispatch.events['original']
+        self.assertEqual(self.automatic_at(1000)['writes'],0)
+        self.assertEqual(self.automatic_at(1300)['writes'],0)
+        self.assertTrue(self.bci.events)
+        self.assertEqual(len(core.run(self.p)['bci_delete_reviews']),1)
+
     def test_work_order_copy_strips_job_number_and_includes_crew_on_create(self):
         core.configure_pair(self.p,{'bci_all_sources':'1'})
         self.bci.seed('visit',appointment('26-273 : PARKING : WO5'),crew=('Alex Example','Terry Example'))
@@ -575,6 +644,20 @@ class BCIWebTest(test_sync.WebTest):
             row=core.get_pair(db,1)
             self.assertEqual((row['bci_all_sources'],row['auto'],row['armed']),(1,0,0))
             self.assertEqual(core.source_affixes(row)['b'],('[B] ',''))
+
+    def test_dashboard_saves_outlook_deletion_policy_and_requires_rearming_once(self):
+        csrf=self.login()
+        self.client.post('/sync/pairs',data={'a':'first','b':'second','c':'third','csrf':csrf})
+        self.assertIn(b'When an original Outlook appointment is deleted',self.client.get('/sync/').data)
+        with core.db() as db:
+            self.assertFalse(core.get_pair(db,1)['bci_outlook_deletes'])
+            db.execute('update pairs set auto=1,armed=1 where id=1')
+        result=self.client.post('/sync/pairs/1/settings',data={'csrf':csrf,
+            'bci_all_sources':'1','bci_outlook_deletes':'1'},follow_redirects=True)
+        self.assertIn(b'Automatically remove unchanged copies',result.data)
+        with core.db() as db:
+            row=core.get_pair(db,1)
+            self.assertEqual((row['bci_outlook_deletes'],row['auto'],row['armed']),(1,0,0))
 
     def test_dashboard_relink_uses_fresh_review_and_confirmation(self):
         csrf=self.login()

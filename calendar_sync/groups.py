@@ -36,15 +36,20 @@ def validate_rules(rule, form):
 
 def configure(db, row, rule, form, affixes):
     from . import bci_group
-    full=0
+    full=outlook_deletes=0
     if c.configuration(db).get(row['c'],{}).get('kind')=='bci':
         full=bci_group.validate(rule,form,existing=row['bci_all_sources'])
+        setting=form.get('bci_outlook_deletes',str(row['bci_outlook_deletes']))
+        if setting not in ('0','1'):
+            raise SyncError('Choose how to handle deletion of Outlook originals.')
+        outlook_deletes=int(setting)
     policy = validate_rules(rule, form)
-    if (*c.pair_rules(row), row['c_copy_policy'], row['origin_affixes'], row['bci_all_sources']) == (*rule, policy, affixes, full):
+    if (*c.pair_rules(row), row['c_copy_policy'], row['origin_affixes'], row['bci_all_sources'], row['bci_outlook_deletes']) == (*rule, policy, affixes, full, outlook_deletes):
         return False
     db.execute('update pairs set sync_mode=?,title_prefix=?,title_suffix=?,a_copy_policy=?,b_copy_policy=?,'
-               'c_copy_policy=?,origin_affixes=?,bci_all_sources=?,auto=0,armed=0,status=? where id=?',
-               (*rule, policy, affixes,full, 'Rules changed. Automatic sync is paused; run a fresh preview.', row['id']))
+               'c_copy_policy=?,origin_affixes=?,bci_all_sources=?,bci_outlook_deletes=?,auto=0,armed=0,status=? where id=?',
+               (*rule, policy, affixes,full,outlook_deletes, 'Rules changed. Automatic sync is paused; run a fresh preview.', row['id']))
+    db.execute('delete from bci_missing_originals where pair=?',(row['id'],))
     return True
 
 

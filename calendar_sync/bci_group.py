@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 import re
+from time import time
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -21,10 +22,16 @@ create table if not exists bci_pending(
  pair integer not null, origin text not null, original text not null, dest text not null,
  marker text not null, intent text not null,
  primary key(pair,origin,original,dest), unique(pair,marker));
+create table if not exists bci_missing_originals(
+ pair integer not null, origin text not null, original text not null,
+ evidence text not null, first_seen real not null,
+ primary key(pair,origin,original));
 """
 MODE = 'BCI Ops ↔ Outlook dispatch, plus Busy-only visibility'
 ZONE = ZoneInfo('America/New_York')
 SIDES = 'abc'
+DELETE_CONFIRM_SECONDS = 60
+DELETE_OBSERVATION_TTL = 86400
 JOB_NUMBER = re.compile(r'^\d{2}-\d{3,}\s*(?::|·)\s*(?=\S)')
 
 
@@ -294,7 +301,7 @@ def relink(db,row,remote,key):
         raise
 
 
-def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
+def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observe_auto=False):
     p=row['id']
     choices=choices or {}
     delete_review=set(delete_review)
@@ -304,6 +311,12 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
     scans={s:remote[s].snapshot(start,end) for s in SIDES}
     dbrows={(x['origin'],x['original']):x for x in db.execute('select * from bci_links where pair=?',(p,))}
     pending={(r['origin'],r['original'],r['dest']):r for r in db.execute('select * from bci_pending where pair=?',(p,))}
+    observations={}
+    previous={}
+    now=time()
+    if observe_auto and row['bci_outlook_deletes']:
+        previous={(r['origin'],r['original']):r for r in
+                  db.execute('select * from bci_missing_originals where pair=?',(p,))}
     recognized={s:{x[s+'_id'] for x in dbrows.values() if x[s+'_id']} for s in SIDES}
     markers={s:{} for s in SIDES}
     awaiting={(r['dest'],r['marker']) for r in pending.values()}
@@ -419,8 +432,27 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
             review_key=action_key(family)
             if missing_external and not c_gone and eligible(bc):
                 reviewables.append({'key':review_key,'title':bc.value['title'],'side':missing_external})
-            if not c_gone and not (missing_external and review_key in delete_review):
-                hold('A linked appointment was not found. No deletion was inferred.',bc or a)
+            automatic_delete=False
+            if (observe_auto and row['bci_outlook_deletes'] and missing_external==origin
+                    and not c_gone and eligible(bc) and bc.bci_kind=='appointment'
+                    and not any((*family,s) in pending for s in SIDES)
+                    and all(not ids[s] or (eligible(live[s]) and bool(live[s].marker)
+                            and bool(live[s].version) and c.sig(live[s])==stored[s+'_sig'])
+                            for s in SIDES if s!=origin)):
+                # A calendar-view miss is not deletion. The calendar lookup
+                # and mailbox-wide lookup both missed the original. Require a
+                # later independent scan with the same remaining copies.
+                evidence=c.digest([ids[origin],*[etag(live[s]) for s in SIDES if s!=origin]])
+                old=previous.get(family)
+                first=old['first_seen'] if (old and old['evidence']==evidence
+                                           and 0<=now-old['first_seen']<DELETE_OBSERVATION_TTL) else now
+                observations[family]=(evidence,first)
+                automatic_delete=now-first>=DELETE_CONFIRM_SECONDS
+                if not automatic_delete:
+                    hold('Original missing. Waiting for a second automatic check before deleting copies.',bc,calendar=origin)
+                    continue
+            if not c_gone and not automatic_delete and not (missing_external and review_key in delete_review):
+                hold('A linked appointment was not found. No deletion was inferred.',bc or a,calendar=missing_external or None)
                 continue
             vanished='c' if c_gone else missing_external
             cleanup=[]
@@ -612,7 +644,7 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
             offered={e.id for e in list(adopters.values())[:35]}
             unmatched=[(s,e) for s,e in unmatched if s!='b' or e.id not in offered]
         unmatched_repairs=[dict(dest=s,title=e.value['title'],start=e.value['start']) for s,e in unmatched[:35]]
-    return ops,held,exclusions,skipped,options,reviewables,approved,repairs,manual_repairs,unmatched_repairs,adoptions
+    return ops,held,exclusions,skipped,options,reviewables,approved,repairs,manual_repairs,unmatched_repairs,adoptions,observations
 
 
 def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
@@ -621,11 +653,11 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
     p=row['id']
     run_id=history.begin(db,p,'bci',auto) if apply else None
     try:
-        ops,held,exclusions,skipped,options,reviewables,approved,repairs,manual_repairs,unmatched_repairs,adoptions=plan(db,row,remote,choices=choices,
-                            delete_review=delete_review,show_relinks=not apply and not auto)
+        ops,held,exclusions,skipped,options,reviewables,approved,repairs,manual_repairs,unmatched_repairs,adoptions,observations=plan(db,row,remote,choices=choices,
+                            delete_review=delete_review,show_relinks=not apply and not auto,observe_auto=apply and auto)
         limit=c.write_limit()
         info={
-            'fingerprint':c.digest([list(c.pair_rules(row)),row['origin_affixes'],row['bci_all_sources'],row['a_identity'],row['b_identity'],row['c_identity'],
+            'fingerprint':c.digest([list(c.pair_rules(row)),row['origin_affixes'],row['bci_all_sources'],row['bci_outlook_deletes'],row['a_identity'],row['b_identity'],row['c_identity'],
                 choices or {},sorted(delete_review),[op.signature() for op in ops]]),
             'total':len(ops),'writes':sum(op.kind in c.WRITE_KINDS for op in ops),
             'write_limit':limit,'preview_count':sum(o.kind not in ('baseline','close') for o in ops),
@@ -644,6 +676,11 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
         if not auto and info['fingerprint']!=expected:
             raise SyncError('The plan changed since your preview. Review a new preview before syncing.')
         c.require_write_limit(ops,auto)
+        if auto:
+            db.execute('delete from bci_missing_originals where pair=?',(p,))
+            db.executemany('insert into bci_missing_originals values(?,?,?,?,?)',
+                           [(p,*family,*evidence) for family,evidence in observations.items()])
+            db.commit()
         changes={}
         done=0
         for op in ops:
@@ -739,6 +776,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
             elif op.kind=='close':
                 db.execute('update bci_links set closed=1 where pair=? and origin=? and original=?',(p,*op.family))
                 db.execute('delete from bci_pending where pair=? and origin=? and original=?',(p,*op.family))
+                db.execute('delete from bci_missing_originals where pair=? and origin=? and original=?',(p,*op.family))
             elif op.kind=='baseline':
                 fresh={s:changes.get((s,e.id),e) for s,e in op.guards}
                 db.execute('update bci_links set a_sig=?,c_sig=?,a_time=?,c_time=? where pair=? and origin=? and original=?',

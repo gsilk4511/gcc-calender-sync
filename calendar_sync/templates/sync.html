@@ -65,6 +65,12 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 <option value="1" {% if initial.bci_all_sources %}selected{% endif %}>All three calendars send and receive titles and locations</option>
 </select></label>
 <p class="muted dim">This can include unshared BCI appointments visible to the service account. Only enable all three sources if everyone with access to these calendars is authorized to see the copied titles and locations. Existing managed Busy copies may become detailed after you review and apply a new preview.</p>
+<label>When an original Outlook appointment is deleted
+<select name="bci_outlook_deletes">
+<option value="0" {% if not initial.bci_outlook_deletes %}selected{% endif %}>Require review before removing copies</option>
+<option value="1" {% if initial.bci_outlook_deletes %}selected{% endif %}>Automatically remove unchanged copies</option>
+</select></label>
+<p class="muted dim">Automatic sync checks that the original is missing twice before removing unchanged managed copies of standalone appointments. Moves, changed copies, and work-order visits still require review. This setting does not delete the original.</p>
 {% endif %}
 <div class="row actions">
 {% if group %}

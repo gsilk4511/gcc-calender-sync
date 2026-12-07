@@ -469,6 +469,8 @@ def pair_action(p,action):
                 if action=='enable' and (not core.get_pair(c,p)['armed'] or request.form.get('confirm')!='yes'):
                     raise SyncError('Complete a manual sync and confirm before enabling automatic writes.')
                 c.execute('update pairs set auto=? where id=?',(action=='enable',p))
+                if action=='pause':
+                    c.execute('delete from bci_missing_originals where pair=?',(p,))
             flash('Automatic sync enabled. The worker must also be running.' if action=='enable'
                   else 'Automatic sync is paused.')
     except SyncError as e:
