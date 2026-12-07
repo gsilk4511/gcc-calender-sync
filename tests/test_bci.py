@@ -417,6 +417,29 @@ class TestBCI(unittest.TestCase):
             db.execute('update pairs set b_identity=? where id=?',(core.identity(self.config['second']),self.p))
         core.configure_pair(self.p,{'bci_all_sources':'1','b_title_prefix':'[GCC] '})
 
+    def test_meeting_mirror_on_syncro_creates_only_standalone_appointments(self):
+        from dataclasses import replace
+        self.enable_outlook_second()
+        self.busy.events['recurrence']=Event('recurrence',appointment('Guest meeting'),'1',mirror_only=True)
+        preview=core.run(self.p)
+        self.assertFalse(preview['bci_choices'])
+        self.sync(); self.sync()
+        bci=next(iter(self.bci.events.values()))
+        self.assertEqual(bci.bci_kind,'appointment')
+        outlook=next(iter(self.dispatch.events.values()))
+        self.assertEqual(outlook.value['title'],'[GCC] Guest meeting')
+        self.busy.events['recurrence']=replace(self.busy.events['recurrence'],
+            value=appointment('Guest meeting',2),version='2')
+        self.assertEqual(self.sync()['writes'],2)
+        self.assertEqual(self.bci.events[bci.id].value['start'],appointment(shift=2)['start'])
+        self.assertEqual(self.dispatch.events[outlook.id].value['start'],appointment(shift=2)['start'])
+        self.bci.update(self.bci.events[bci.id],appointment('Local edit',3))
+        self.assertEqual(self.sync()['writes'],0)
+        self.bci.delete(self.bci.events[bci.id])
+        self.assertEqual(self.sync()['writes'],0)
+        self.assertIn('recurrence',self.busy.events)
+        self.assertFalse(self.busy.writes)
+
     def test_bci_group_and_outlook_pair_share_syncro_without_fanning_out_copies(self):
         self.enable_outlook_second()
         self.config['other']={**self.config['second'],'calendar_id':'other'}

@@ -65,3 +65,8 @@ Do **not** paste secret-bearing terminal output or `.env` into ChatGPT. If you g
 ## Reuse a calendar
 
 You can configure one calendar in multiple syncs with different destinations, for example Work ↔ Calendar A and Work ↔ Calendar B. Appointments created on Work can sync to both destinations. Appointments copied onto Work by a sync are not sent on to another sync. Use a single three-calendar group if originals from every member should reach both others. Two separate syncs cannot contain the same two calendar endpoints, even if one is a three-calendar group.
+
+
+## Outlook meetings and recurring events
+
+Enable **Copy occurrences and meetings without invitations** in a pair or group. Outlook recurring occurrences and exceptions within the sync window are individual copies, not a new recurring series. A copy is a standalone appointment with the configured title/location or Busy-only policy; it has no guest list, invitation, meeting body or conferencing link. Originals can be edited in Outlook, not through a copy. Private, cancelled and declined events are excluded. BCI Ops still requires a supported timed appointment and does not accept all-day events. No existing group opts in automatically.

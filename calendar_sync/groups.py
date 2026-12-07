@@ -44,11 +44,12 @@ def configure(db, row, rule, form, affixes):
             raise SyncError('Choose how to handle deletion of Outlook originals.')
         outlook_deletes=int(setting)
     policy = validate_rules(rule, form)
-    if (*c.pair_rules(row), row['c_copy_policy'], row['origin_affixes'], row['bci_all_sources'], row['bci_outlook_deletes']) == (*rule, policy, affixes, full, outlook_deletes):
+    mirrors=c.outlook_mirror_setting(form,row['outlook_mirrors'])
+    if (*c.pair_rules(row), row['c_copy_policy'], row['origin_affixes'], row['bci_all_sources'], row['bci_outlook_deletes'], row['outlook_mirrors']) == (*rule, policy, affixes, full, outlook_deletes, mirrors):
         return False
     db.execute('update pairs set sync_mode=?,title_prefix=?,title_suffix=?,a_copy_policy=?,b_copy_policy=?,'
-               'c_copy_policy=?,origin_affixes=?,bci_all_sources=?,bci_outlook_deletes=?,auto=0,armed=0,status=? where id=?',
-               (*rule, policy, affixes,full,outlook_deletes, 'Rules changed. Automatic sync is paused; run a fresh preview.', row['id']))
+               'c_copy_policy=?,origin_affixes=?,bci_all_sources=?,bci_outlook_deletes=?,outlook_mirrors=?,auto=0,armed=0,status=? where id=?',
+               (*rule, policy, affixes,full,outlook_deletes,mirrors, 'Rules changed. Automatic sync is paused; run a fresh preview.', row['id']))
     db.execute('delete from bci_missing_originals where pair=?',(row['id'],))
     return True
 
@@ -114,7 +115,7 @@ class Op:
 
     def fingerprint(self):
         def state(event):
-            return [event.id, event.version, event.value, event.blocks_time, event.marker] if event else None
+            return [event.id, event.version, event.value, event.blocks_time, event.marker, event.mirror_only] if event else None
         return [self.kind, self.side, self.dest_side, self.family, state(self.source), state(self.target),
                 self.payload, self.prefix, self.suffix, self.busy, self.marker,
                 [[s, state(e)] for s, e in self.guards]]
@@ -211,6 +212,10 @@ def plan(db, row, remote):
             m = linked.get(s)
             if not m:
                 continue
+            if s!=origin and (e.mirror_only or (original.mirror_only and c.sig(e)!=m['sig'])):
+                hold('Original meetings and recurring events are copy-only. Edited copies do not sync back.',e)
+                failed=True
+                break
             if m['busy']:
                 if c.sig(e) != m['sig'] or e.blocks_time is not True:
                     hold('A Busy-only copy was edited. Restore it before syncing this appointment.', e, mask=True)
@@ -309,7 +314,7 @@ def run(db, row, *, apply, expected, auto):
         limit=c.write_limit()
         info = dict(
             fingerprint=c.digest([[row[k] for k in ('a_identity','b_identity','c_identity','title_prefix',
-                                                      'title_suffix','origin_affixes','a_copy_policy','b_copy_policy','c_copy_policy')],
+                                                      'title_suffix','origin_affixes','a_copy_policy','b_copy_policy','c_copy_policy','outlook_mirrors')],
                                   [op.fingerprint() for op in ops]]),
             total=len(ops), writes=sum(op.kind in c.WRITE_KINDS for op in ops),
             write_limit=limit, preview_count=len(ops),

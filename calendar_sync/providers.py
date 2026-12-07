@@ -62,6 +62,7 @@ class Event:
     crew: tuple = ()
     bci_kind: str = ''
     workorder: str = ''
+    mirror_only: bool = False
 
 def normalized(title, start, end, *, all_day=False, location=''):
     if all_day:
@@ -156,9 +157,10 @@ OUTLOOK_COPY_TOKEN = re.compile(r'[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}')
 
 class Graph(OAuth):
     ambiguous_create_hold = True
+    mirror_events = False
     origin = 'https://graph.microsoft.com'
     fields = ('id,subject,start,end,isAllDay,location,attendees,isCancelled,sensitivity,'
-              'type,recurrence,isOnlineMeeting,isOrganizer,changeKey,transactionId,showAs')
+              'type,recurrence,isOnlineMeeting,isOrganizer,changeKey,transactionId,showAs,responseStatus')
     pref = {'Prefer': 'outlook.timezone="UTC", IdType="ImmutableId"'}
 
     def __init__(self, c):
@@ -184,9 +186,16 @@ class Graph(OAuth):
         value = None
         transaction=x.get('transactionId')
         marker=transaction if isinstance(transaction,str) and OUTLOOK_COPY_TOKEN.fullmatch(transaction) else ''
-        if (x.get('type') == 'singleInstance' and isinstance(x.get('attendees'), list)
-            and not x['attendees'] and not x.get('recurrence') and x.get('isCancelled') is False
-            and x.get('isOnlineMeeting') is False and x.get('isOrganizer') is True and x.get('sensitivity') == 'normal' and informative(x)):
+        kind=x.get('type')
+        guests=x.get('attendees')
+        recurring=kind in ('occurrence','exception')
+        meeting=bool(guests) or x.get('isOnlineMeeting') is True or x.get('isOrganizer') is False
+        ordinary=(kind=='singleInstance' and not guests and not x.get('recurrence')
+                  and x.get('isOnlineMeeting') is False and x.get('isOrganizer') is True)
+        mirror=(self.mirror_events and not marker and (recurring or kind=='singleInstance' and meeting)
+                and (x.get('responseStatus') or {}).get('response')!='declined')
+        if ((ordinary or mirror) and isinstance(guests,list) and x.get('isCancelled') is False
+                and x.get('sensitivity')=='normal' and informative(x)):
             start, end = (dt(x[k]['dateTime']) for k in ('start','end'))
             for entry in (x['start'], x['end']):
                 if entry.get('timeZone', '').lower() not in ('utc', 'etc/utc'):
@@ -213,7 +222,7 @@ class Graph(OAuth):
                 'Unsupported event or missing information')
         return Event(x['id'], value, resource_version(x), marker,
                      False if availability=='free' else True if availability in ('busy','oof','tentative','workingElsewhere') else None,
-                     reason if value is None else '')
+                     reason if value is None else '',mirror_only=bool(mirror and value))
 
     def snapshot(self, start, end):
         url = self.base + '/calendarView'
@@ -258,6 +267,8 @@ class Graph(OAuth):
     def update(self, expected, value, *, busy_only=False):
         current = self.get(expected.id)
         require_same(expected, current)
+        if current.mirror_only:
+            raise SyncError('Original meetings and recurring events are copy-only. No Outlook changes made.')
         if not current.version:
             raise SyncError('Microsoft Graph did not provide an event version. No overwrite performed.')
         headers = dict(self.pref)
@@ -281,6 +292,8 @@ class Graph(OAuth):
         raw=self.json(self.api('GET',path,params={'$select':fields},headers=self.pref))
         current=self.parse(raw)
         require_same(expected,current)
+        if current.mirror_only:
+            raise SyncError('Original meetings and recurring events are copy-only. No Outlook changes made.')
         version=current.version
         if not version.startswith(('W/"','"')):
             raise SyncError('Outlook did not provide a version tag. No event body was overwritten.')
@@ -295,6 +308,8 @@ class Graph(OAuth):
     def delete(self,expected):
         current=self.get(expected.id)
         require_same(expected,current)
+        if current.mirror_only:
+            raise SyncError('Original meetings and recurring events are copy-only. No Outlook changes made.')
         if not current.version.startswith(('W/"','"')):
             raise SyncError('Outlook did not provide a version tag. No deletion performed.')
         self.api('DELETE',self.base+'/events/'+part(expected.id),accepted=(204,),headers={**self.pref,'If-Match':current.version})
@@ -397,7 +412,7 @@ class Google(OAuth):
 
 
 def require_same(expected,current):
-    if not current or current.value is None or current.value!=expected.value or current.version!=expected.version or current.blocks_time!=expected.blocks_time:
+    if not current or current.value is None or current.value!=expected.value or current.version!=expected.version or current.blocks_time!=expected.blocks_time or current.mirror_only!=expected.mirror_only:
         raise SyncError('An appointment changed since the scan. Run Preview again.')
 
 class CalDAV(HTTP):

@@ -70,7 +70,7 @@ def action_key(key):
 def etag(event):
     if not event:
         return None
-    return [event.id,event.value,event.version,event.marker,event.blocks_time,event.crew,event.bci_kind,event.workorder]
+    return [event.id,event.value,event.version,event.marker,event.blocks_time,event.crew,event.bci_kind,event.workorder,event.mirror_only]
 
 
 @dataclass(frozen=True)
@@ -209,7 +209,7 @@ def relink_candidates(row,scans,links,pending,foreign):
         for e in scans[side].values():
             link=links.get((side,e.id))
             reviewed_original=(side=='b' and link and not link['closed'] and link['b_id']==e.id)
-            if (not eligible(e) or e.id in foreign[side] or (e.marker and not reviewed_original)
+            if (not eligible(e) or e.mirror_only or e.id in foreign[side] or (e.marker and not reviewed_original)
                     or (side,e.id) in awaiting_families):
                 continue
             if e.id in known[side] and (not link or link['closed'] or link[side+'_id']!=e.id):
@@ -422,9 +422,16 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
         if stale:
             continue
         a,b,bc=(live[s] for s in SIDES)
+        mirror=bool(live[origin] and live[origin].mirror_only)
+        if any(e and e.mirror_only for s,e in live.items() if s!=origin):
+            hold('A linked destination is now a meeting or recurring event. No changes made.',live[origin])
+            continue
         guards=tuple((s,e) for s,e in live.items() if c.valid(e))
         if stored and ((ids['a'] and a is None) or (ids['c'] and bc is None)
                        or (origin=='b' and ids['b'] and b is None)):
+            if mirror:
+                hold('A copy of this meeting is missing. The original was not changed.',live[origin])
+                continue
             c_gone=bool(ids['c'] and bc is None and remote['c'].deleted(ids['c']))
             # Outlook 404 alone can mean more than deletion. Require a second
             # lookup, verified calendar access, and a person's explicit selection.
@@ -500,7 +507,7 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
                 hold('A similar booking already exists. No duplicate was created.',source)
                 continue
         selected=''
-        if bc is None and origin in 'ab':
+        if bc is None and origin in 'ab' and not mirror:
             selection_key=action_key(family)
             selected=choices.get(selection_key,'')
             if selected and selected not in approved:
@@ -509,7 +516,7 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
         if not a or not bc:
             source=live[origin]
             dest='c' if not bc else 'a'
-            desired=bc.value if bc and dest=='a' else source.value
+            desired=bc.value if bc and dest=='a' and not mirror else source.value
             rendering=detail(desired,dest)
             journal=pending.get((*family,dest))
             if dest not in recovered and stored and origin=='b' and source.marker:
@@ -558,6 +565,9 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
         if any(raw.get(side) is None for side in external):
             continue
         is_visit=bc.bci_kind=='visit'
+        if mirror and any(s!=origin and e and c.sig(e)!=stored[s+'_sig'] for s,e in live.items()):
+            hold('Original meetings and recurring events are copy-only. Edited copies do not sync back.',live[origin])
+            continue
         edited={}
         changed=False
         for side,value in raw.items():
@@ -571,7 +581,7 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
             hold('More than one calendar changed this booking. Resolve the conflict before syncing.',bc)
             continue
         edit=next(iter(edited.values()),None)
-        chosen=({**bc.value,**edit} if is_visit else edit) if edit else bc.value
+        chosen=live[origin].value if mirror else ({**bc.value,**edit} if is_visit else edit) if edit else bc.value
         next_a=detail(chosen,'a')
         b_to_busy=not full
         next_b=c.busy_value(chosen,pre,suf) if b_to_busy else detail(chosen,'b')
@@ -581,7 +591,7 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
         b_crew_change=b_crew is not None and c.digest(b_crew)!=stored['b_crew_sig']
         todo=[]
         if bc.value!=chosen:
-            side=next((s for s in external if s in edited),'a')
+            side=origin if mirror else next((s for s in external if s in edited),'a')
             todo.append(make('update',side,'c',family,chosen,live[side],bc,guards=guards))
         if a.value!=next_a or crew_change:
             todo.append(make('update','c','a',family,next_a,bc,a,guards=guards,names=crew))
@@ -660,7 +670,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
                             delete_review=delete_review,show_relinks=not apply and not auto,observe_auto=apply and auto)
         limit=c.write_limit()
         info={
-            'fingerprint':c.digest([list(c.pair_rules(row)),row['origin_affixes'],row['bci_all_sources'],row['bci_outlook_deletes'],row['a_identity'],row['b_identity'],row['c_identity'],
+            'fingerprint':c.digest([list(c.pair_rules(row)),row['origin_affixes'],row['bci_all_sources'],row['bci_outlook_deletes'],row['outlook_mirrors'],row['a_identity'],row['b_identity'],row['c_identity'],
                 choices or {},sorted(delete_review),[op.signature() for op in ops]]),
             'total':len(ops),'writes':sum(op.kind in c.WRITE_KINDS for op in ops),
             'write_limit':limit,'preview_count':sum(o.kind not in ('baseline','close') for o in ops),

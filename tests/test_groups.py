@@ -133,6 +133,19 @@ class GroupTest(unittest.TestCase):
         self.assertEqual(self.sync()['writes'],0)
         self.assertFalse(self.remote['c'].events)
 
+    def test_group_copies_meetings_but_does_not_send_copy_edits_back(self):
+        from dataclasses import replace
+        self.make()
+        a,b,c=self.remote.values()
+        original=a.set('meeting',appointment('Meeting'))
+        a.events[original.id]=replace(original,mirror_only=True)
+        self.assertEqual(self.sync()['writes'],2)
+        bc=next(iter(b.events.values()))
+        b.set(bc.id,appointment('Edited copy'),bc.marker)
+        self.assertEqual(self.sync()['writes'],0)
+        self.assertFalse(a.writes)
+        self.assertEqual(next(iter(c.events.values())).value['title'],'Meeting')
+
     def test_stale_preview_and_membership(self):
         self.make()
         self.remote['b'].set('original',appointment())

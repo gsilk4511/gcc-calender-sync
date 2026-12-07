@@ -82,6 +82,12 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 {{ policy('b_copy_policy','What to copy: second → first',copy_options,initial) }}
 {% endif %}
 </div>
+<label>Outlook recurring events and meetings
+<select name="outlook_mirrors">
+<option value="0" {% if not initial.outlook_mirrors %}selected{% endif %}>Skip recurring events and meetings</option>
+<option value="1" {% if initial.outlook_mirrors %}selected{% endif %}>Copy occurrences and meetings without invitations</option>
+</select></label>
+<p class="muted dim">Outlook occurrences inside the sync window are copied individually. Existing detail or Busy-only rules apply. Private, cancelled and declined items stay excluded. Attendees, invitations and meeting links are not copied. Make changes on the original Outlook event.</p>
 <p class="muted dim">These labels follow the calendar where the event was created. They apply to new copies, including Busy-only copies. Existing copies keep their labels. Include any spaces you want around the title.</p>
 {% endmacro %}
 {% if login %}
@@ -108,7 +114,7 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 </div>{{ pair_fields(modes,copy_modes,{},true) }}<button>Create three-calendar group</button></form>
 </details>
 {% endif %}
-<p class="muted dim">Appointments without guests only. Private events, meetings and recurrence are skipped. Deletions never propagate.</p>
+<p class="muted dim">Private events are always skipped. Outlook meetings and recurring occurrences are skipped unless enabled above. Standard pairs and groups do not propagate deletions.</p>
 </article>
 {% for p in pairs %}
 {% set j=p.job %}{% set value=j.get('value') %}

@@ -43,7 +43,8 @@ RULE_COLUMNS={
              'c_copy_policy':"text not null default 'details'",
              'origin_affixes':"text not null default '{}'",
              'bci_all_sources':"integer not null default 0",
-             'bci_outlook_deletes':"integer not null default 0"},
+             'bci_outlook_deletes':"integer not null default 0",
+             'outlook_mirrors':"integer not null default 0"},
     'bci_links':{'b_time':"text not null default ''",
                  'b_detailed':"integer not null default 0",
                  'b_crew_sig':"text not null default ''"},
@@ -96,6 +97,13 @@ def source_affixes(row):
 def pair_rules(pair):
     return (pair['sync_mode'],pair['title_prefix'],pair['title_suffix'],pair['a_copy_policy'],pair['b_copy_policy'])
 
+def outlook_mirror_setting(form,existing=0):
+    value=form.get('outlook_mirrors',str(existing))
+    if value not in ('0','1'):
+        raise SyncError('Choose whether to copy Outlook meetings and recurring events.')
+    return int(value)
+
+
 def configure_pair(p,form):
     rule=rules_from_form(form)
     with exclusive(),db() as c:
@@ -109,10 +117,11 @@ def configure_pair(p,form):
         if row['c']:
             from . import groups
             return groups.configure(c,row,rule,form,affixes)
-        if pair_rules(row)==rule and affixes==row['origin_affixes']:
+        mirrors=outlook_mirror_setting(form,row['outlook_mirrors'])
+        if pair_rules(row)==rule and affixes==row['origin_affixes'] and mirrors==row['outlook_mirrors']:
             return False
-        c.execute("update pairs set sync_mode=?,title_prefix=?,title_suffix=?,a_copy_policy=?,b_copy_policy=?,origin_affixes=?,auto=0,armed=0,status=? where id=?",
-                  (*rule,affixes,'Rules changed. Automatic sync is paused; run a fresh preview.',p))
+        c.execute("update pairs set sync_mode=?,title_prefix=?,title_suffix=?,a_copy_policy=?,b_copy_policy=?,origin_affixes=?,outlook_mirrors=?,auto=0,armed=0,status=? where id=?",
+                  (*rule,affixes,mirrors,'Rules changed. Automatic sync is paused; run a fresh preview.',p))
         return True
 
 
@@ -346,9 +355,9 @@ def create_pair(a,b,config,form=None,*,third=''):
     policy=groups.validate_rules(rule,form) if third else 'details'
     with exclusive(),db() as c:
         assert_distinct_routes(c,ids)
-        return c.execute('insert into pairs(a,b,a_identity,b_identity,sync_mode,title_prefix,title_suffix,a_copy_policy,b_copy_policy,c,c_identity,c_copy_policy,origin_affixes,bci_all_sources) '
-                         'values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(a,b,*ids[:2],*rule,third,ids[2] if third else '',policy,
-                           origin_affixes(form,'abc' if third else 'ab'),full)).lastrowid
+        return c.execute('insert into pairs(a,b,a_identity,b_identity,sync_mode,title_prefix,title_suffix,a_copy_policy,b_copy_policy,c,c_identity,c_copy_policy,origin_affixes,bci_all_sources,outlook_mirrors) '
+                         'values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(a,b,*ids[:2],*rule,third,ids[2] if third else '',policy,
+                           origin_affixes(form,'abc' if third else 'ab'),full,outlook_mirror_setting(form))).lastrowid
 
 def get_pair(c,p):
     x=c.execute('select * from pairs where id=?',(p,)).fetchone()
@@ -361,6 +370,9 @@ def clients(pair,config):
     if any(n not in config or identity(config[n])!=pair[s+'_identity'] for s,n in members.items()):
         raise SyncError('A connection now points to a different calendar. No sync performed.')
     remote={s:provider_for(n,config[n]) for s,n in members.items()}
+    for s,n in members.items():
+        if config[n]['kind']=='outlook':
+            remote[s].mirror_events=bool(pair['outlook_mirrors'])
     if pair['bci_all_sources'] and 'c' in remote and config[pair['c']]['kind']=='bci':
         remote['c'].enable_expanded_scope()
     return remote
@@ -471,6 +483,10 @@ def plan(c,p,remote,*,allow_new_links=True):
         stamp=(item['decorated_side'],item['title_prefix'],item['title_suffix'])
         marked=[s for s,e in (('a',a),('b',b)) if e.marker]
         copy_side=item['copy_side'] or stamp[0] or (marked[0] if len(marked)==1 else '')
+        mirrors=[s for s,e in (('a',a),('b',b)) if e.mirror_only]
+        if mirrors and (len(mirrors)!=1 or copy_side!=other(mirrors[0]) or changed[copy_side]):
+            hold('Original meetings and recurring events are copy-only. Edited copies do not sync back.',a)
+            continue
         busy_link=bool(item['busy_only'])
         # A private placeholder is always derived from its original, never a source.
         if busy_link or (copy_side and other(copy_side) in busy_sources):
@@ -553,7 +569,7 @@ def plan(c,p,remote,*,allow_new_links=True):
             if len(first)!=1 or len(second)!=1:
                 continue
             a,b=first[0],second[0]
-            if (a.value!=b.value or a.marker or b.marker
+            if (a.value!=b.value or a.marker or b.marker or a.mirror_only or b.mirror_only
                     or a.id in known['a'] or b.id in known['b']
                     or a.id in recovered['a'] or b.id in recovered['b']
                     or ('a',a.id) in pend or ('b',b.id) in pend):
@@ -604,7 +620,8 @@ def fingerprint(ops,rules):
     return digest([rules,[(op.kind,op.side,op.source.id,op.source.version,op.source.value,
                           op.target.id if op.target else None,op.target.version if op.target else None,
                           op.target.value if op.target else None,op.marker,op.payload,op.stamp,op.copy_side,op.busy_only,
-                          op.source.blocks_time,op.target.blocks_time if op.target else None) for op in ops]])
+                          op.source.blocks_time,op.target.blocks_time if op.target else None,
+                          op.source.mirror_only,op.target.mirror_only if op.target else None) for op in ops]])
 
 WRITE_KINDS=frozenset(('create','update','mask','delete'))
 
@@ -699,7 +716,7 @@ def run(pair_id,*,apply=False,expected=None,auto=False,bci_choices=None,bci_dele
             remote=clients(pair,configuration())
             ops,held,exclusions,skipped,skipped_examples=plan(c,pair_id,remote,allow_new_links=not auto)
             excluded=sum(exclusions.values())
-            info=summary(ops,held,excluded,(*pair_rules(pair),pair['origin_affixes']))
+            info=summary(ops,held,excluded,(*pair_rules(pair),pair['origin_affixes'],pair['outlook_mirrors']))
             if not apply:
                 return info
             history.planned(c,run_id,ops,held,exclusions,skipped,skipped_examples)

@@ -157,6 +157,19 @@ class EngineTest(unittest.TestCase):
             self.assertEqual((preview['writes'],preview['held_count'],preview['excluded']),(0,0,1))
         self.assertEqual(self.run_sync()['writes'],0)
 
+    def test_pair_meeting_copies_never_edit_the_outlook_original(self):
+        from dataclasses import replace
+        self.a.events['meeting']=replace(Event('meeting',appointment('Guest appointment'),'1'),mirror_only=True)
+        self.assertEqual(self.run_sync()['writes'],1)
+        event=next(iter(self.b.events.values()))
+        self.a.events['meeting']=replace(self.a.events['meeting'],value=appointment('Moved meeting',1),version='2')
+        self.assertEqual(self.run_sync()['writes'],1)
+        self.assertEqual(self.b.events[event.id].value['title'],'Moved meeting')
+        self.b.set(event.id,appointment('Changed copy',2),event.marker)
+        self.assertEqual(self.run_sync()['writes'],0)
+        self.assertEqual(self.a.events['meeting'].value['title'],'Moved meeting')
+        self.assertFalse(self.a.writes)
+
     def test_unattended_runs_require_pair_to_be_enabled(self):
         self.a.set('A',appointment())
         self.assertIsNone(core.run(self.p,apply=True,auto=True))
@@ -181,6 +194,34 @@ class ProviderTests(unittest.TestCase):
         for k,v in [('sensitivity','private'),('attendees',[{}]),('type','occurrence'),('isOnlineMeeting',True),('isCancelled',True)]:
             self.assertIsNone(g.parse({**r,k:v}).value)
         self.assertIn('a%2Fb',g.base)
+
+    def test_outlook_occurrences_and_guests_are_opt_in_and_copy_only(self):
+        g=Graph(dict(mailbox='user@example.com',calendar_id='id',tenant_id='t'))
+        raw=dict(id='one',subject='Network review',start={'dateTime':'2026-12-08T14:00:00','timeZone':'UTC'},
+                 end={'dateTime':'2026-12-08T15:00:00','timeZone':'UTC'},isAllDay=False,
+                 location={'displayName':'Office'},attendees=[{'emailAddress':{'address':'guest@example.invalid'}}],
+                 isCancelled=False,isOnlineMeeting=True,isOrganizer=False,sensitivity='normal',
+                 responseStatus={'response':'accepted'},type='singleInstance',onlineMeeting={'joinUrl':'https://example.invalid/private-meeting'},
+                 body={'content':'Private notes'},changeKey='v1')
+        self.assertIsNone(g.parse(raw).value)
+        g.mirror_events=True
+        e=g.parse(raw)
+        self.assertTrue(e.mirror_only)
+        self.assertEqual(e.value['title'],'Network review')
+        self.assertEqual(set(g.payload(e.value)),{'subject','location','isAllDay','start','end'})
+        occurrence={**raw,'attendees':[],'isOrganizer':True,'isOnlineMeeting':False,'type':'occurrence'}
+        second={**occurrence,'type':'exception','id':'two'}
+        self.assertTrue(g.parse(occurrence).mirror_only)
+        self.assertNotEqual(g.parse(occurrence).id,g.parse(second).id)
+        for bad in (dict(type='seriesMaster'),dict(sensitivity='private'),dict(isCancelled=True),
+                    dict(responseStatus={'response':'declined'})):
+            self.assertIsNone(g.parse({**raw,**bad}).value)
+        with patch.object(g,'get',return_value=e),patch.object(g,'api') as api:
+            with self.assertRaisesRegex(SyncError,'copy-only'):
+                g.update(e,{**e.value,'title':'New title'})
+            with self.assertRaisesRegex(SyncError,'copy-only'):
+                g.delete(e)
+            api.assert_not_called()
 
     def test_google_uses_exclusive_all_day_end_and_ignores_meetings(self):
         g=Google({'calendar_id':'test+id@example.com'})
@@ -247,6 +288,16 @@ class WebTest(unittest.TestCase):
         self.client.post('/sync/pairs',data={'a':'first','b':'third','csrf':csrf})
         with core.db() as db:
             self.assertEqual(db.execute('select count(*) from pairs').fetchone()[0],2)
+
+    def test_outlook_meeting_copy_option_defaults_off_and_saves_from_dashboard(self):
+        csrf=self.login()
+        self.client.post('/sync/pairs',data={'a':'first','b':'second','csrf':csrf})
+        self.assertIn(b'Copy occurrences and meetings without invitations',self.client.get('/sync/').data)
+        with core.db() as db:
+            self.assertEqual(core.get_pair(db,1)['outlook_mirrors'],0)
+        self.client.post('/sync/pairs/1/settings',data={'csrf':csrf,'outlook_mirrors':'1'})
+        with core.db() as db:
+            self.assertEqual(core.get_pair(db,1)['outlook_mirrors'],1)
 
     def test_dashboard_full_pair_preview_and_apply_path(self):
         token=self.login()
