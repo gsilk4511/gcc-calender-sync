@@ -372,15 +372,16 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
     try:
         ops,held,exclusions,skipped,options,reviewables,approved=plan(db,row,remote,choices=choices,
                                                                   delete_review=delete_review)
+        limit=c.write_limit()
         info={
             'fingerprint':c.digest([list(c.pair_rules(row)),row['origin_affixes'],row['bci_all_sources'],row['a_identity'],row['b_identity'],row['c_identity'],
                 choices or {},sorted(delete_review),[op.signature() for op in ops]]),
-            'total':len(ops),'writes':sum(op.kind in ('create','update','delete') for op in ops),
+            'total':len(ops),'writes':sum(op.kind in c.WRITE_KINDS for op in ops),
+            'write_limit':limit,'preview_count':sum(o.kind not in ('baseline','close') for o in ops),
             'held_count':len(held),'excluded':sum(exclusions.values()),
             'held':[{k:v for k,v in h.items() if k!='history_title'} for h in held[:35]],
             'entries':[{'op':op.kind,'side':op.side,'dest_side':op.dest_side,
-                        'title':op.payload['title'],'start':op.payload['start']} for op in ops[:100]
-                        if op.kind not in ('baseline','close')],
+                        'title':op.payload['title'],'start':op.payload['start']} for op in c.visible_operations(ops,limit)],
             'bci_choices':options[:100],'bci_delete_reviews':reviewables[:100],'bci_orders':approved,
             'bci_approved_deletes':sorted(delete_review),
         }
@@ -389,8 +390,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
         history.planned(db,run_id,ops,held,exclusions,skipped,[])
         if not auto and info['fingerprint']!=expected:
             raise SyncError('The plan changed since your preview. Review a new preview before syncing.')
-        if info['writes']>(25 if auto else 100):
-            raise SyncError('Write limit exceeded. Shorten the sync window.')
+        c.require_write_limit(ops,auto)
         changes={}
         done=0
         for op in ops:

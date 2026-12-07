@@ -147,6 +147,35 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(self.sync()['applied'],1)
         self.assertEqual(self.a.events['a'].value['title'],'Changed after upgrade')
 
+class WriteLimitsTest(unittest.TestCase):
+    def test_limits_default_to_larger_bounded_batches(self):
+        with patch.dict(os.environ,{},clear=True):
+            self.assertEqual(core.write_limit(),200)
+            self.assertEqual(core.write_limit(auto=True),200)
+            write=core.Operation('create','a',None,None,None,{})
+            core.require_write_limit([write]*200,True)
+            core.require_write_limit([write]*200,False)
+            with self.assertRaisesRegex(SyncError,'201 planned, 200 allowed'):
+                core.require_write_limit([write]*201,True)
+            with self.assertRaisesRegex(SyncError,'201 planned, 200 allowed'):
+                core.require_write_limit([write]*201,False)
+        for key,auto,value in [('SYNC_MANUAL_WRITE_LIMIT',False,'501'),
+                              ('SYNC_AUTO_WRITE_LIMIT',True,'201'),
+                              ('SYNC_AUTO_WRITE_LIMIT',True,'not-a-number')]:
+            with patch.dict(os.environ,{key:value}):
+                with self.assertRaisesRegex(SyncError,key):
+                    core.write_limit(auto)
+
+    def test_automatic_deletion_cap_and_visible_write_priority(self):
+        record=core.Operation('record','a',None,None,None,{})
+        remove=record._replace(kind='delete')
+        write=record._replace(kind='create')
+        with patch.dict(os.environ,{'SYNC_AUTO_WRITE_LIMIT':'100','SYNC_MANUAL_WRITE_LIMIT':'250'}):
+            with self.assertRaisesRegex(SyncError,'deletion limit'):
+                core.require_write_limit([remove]*26,True)
+            core.require_write_limit([remove]*26,False)
+            self.assertEqual(core.visible_operations([record]*120+[write]*2,3),[write,write,record])
+
 class RulesUITest(unittest.TestCase):
     def test_new_pair_and_existing_settings_from_web_ui(self):
         with tempfile.TemporaryDirectory() as t,patch.dict(os.environ,{'SYNC_DB':t+'/state.db',

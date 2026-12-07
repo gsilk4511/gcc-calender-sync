@@ -141,6 +141,33 @@ class TestBCI(unittest.TestCase):
             core.run(self.p)
         self.assertEqual(self.bci.created,0)
 
+    def test_reviewed_preview_displays_and_applies_more_than_one_hundred_writes(self):
+        for i in range(120):
+            self.bci.seed(f'visit-{i}',appointment(f'Booking {i}'))
+        with patch.dict(os.environ,{'SYNC_MANUAL_WRITE_LIMIT':'250','SYNC_AUTO_WRITE_LIMIT':'50'}):
+            preview=core.run(self.p)
+            self.assertEqual(len(preview['entries']),120)
+            self.assertEqual(preview['write_limit'],250)
+            self.assertEqual(len(self.dispatch.events),0)
+            with core.db() as db:
+                db.execute('update pairs set auto=1 where id=?',(self.p,))
+            with self.assertRaisesRegex(SyncError,'120 planned, 50 allowed'):
+                core.run(self.p,apply=True,auto=True)
+            self.assertEqual(len(self.dispatch.events),0)
+            result=core.run(self.p,apply=True,expected=preview['fingerprint'])
+            self.assertEqual(result['applied'],120)
+            self.assertEqual(len(self.dispatch.events),120)
+
+    def test_manual_limit_rejects_before_any_writes(self):
+        for i in range(3):
+            self.bci.seed(f'visit-{i}',appointment(f'Booking {i}'))
+        with patch.dict(os.environ,{'SYNC_MANUAL_WRITE_LIMIT':'2'}):
+            preview=core.run(self.p)
+            self.assertEqual((preview['writes'],len(preview['entries'])),(3,2))
+            with self.assertRaisesRegex(SyncError,'3 planned, 2 allowed'):
+                core.run(self.p,apply=True,expected=preview['fingerprint'])
+        self.assertFalse(self.dispatch.writes)
+
     def test_full_mode_uses_all_three_originals_without_echoing_copies(self):
         core.configure_pair(self.p,{'bci_all_sources':'1','a_title_prefix':'[A] ','b_title_prefix':'[B] ',
                                     'c_title_prefix':'[C] '})

@@ -89,3 +89,9 @@ References: [Microsoft Graph create event](https://learn.microsoft.com/en-us/gra
 ## Registry build
 
 GitHub Actions tests the code and publishes a Linux amd64 Docker image to GitHub Container Registry on pushes to `main`. The image is tagged `main` and `sha-<commit>`. The workflow uses the repository's automatically provided GitHub token; application credentials are not part of the build. If the package is private, Portainer needs registry credentials or the package owner can explicitly make it public in GitHub. The existing Compose examples build locally; to use the registry build instead, configure both the web app and optional worker to use the same published image and remove the web app's local `build:` setting.
+
+## Write limits for larger syncs
+
+- Reviewed applies default to **200 calendar writes** per run. Set `SYNC_MANUAL_WRITE_LIMIT` to a whole number from **1 to 500** if needed. The preview displays every calendar write for a batch within this limit.
+- The worker defaults to **200 calendar writes** per run. Set `SYNC_AUTO_WRITE_LIMIT` from **1 to 200**. Automatic runs still cannot make more than 25 deletions in a single run, and Outlook deletions that require individual review are not automatically approved.
+- Set these in the Calendar Sync stack environment, not the BCI Ops environment. Keep the web and worker environment aligned. A batch over its limit stops before any calendar writes. Shorten `SYNC_PAST_DAYS` and `SYNC_FUTURE_DAYS` if the initial catch-up is larger than the reviewed limit.

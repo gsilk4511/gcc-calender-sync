@@ -63,7 +63,8 @@ def failure(e):
         message=str(e).lower()
         choices=[
             ('plan changed','The preview became stale. Review a fresh preview.'),
-            ('write limit','The write limit was reached. Shorten the sync window and preview again.'),
+            ('write limit','The write limit was reached. Review the preview, shorten the sync window, or adjust the applicable write limit.'),
+            ('deletion limit','The automatic deletion limit was reached. Review a manual preview instead.'),
             ('did not confirm','The destination did not confirm the expected write. Review the calendars.'),
             ('changed since','An appointment changed during the run. Review it and preview again.'),
             ('expired or was revoked','A provider sign-in expired or was revoked. Reconnect the account.'),

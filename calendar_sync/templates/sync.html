@@ -149,7 +149,8 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 <tr><td>{{ {'create':'Copy','update':'Update','record':'Record link','mask':'Make Busy-only','delete':'Delete/unschedule','recover':'Confirm prior copy'}[e.op] }}</td>
 <td>{% if e.dest_side %}{{ p.names[e.side] }}{% if e.side != e.dest_side %} → {{ p.names[e.dest_side] }}{% endif %}{% else %}{{ 'First → Second' if e.side=='a' else 'Second → First' }}{% endif %}</td><td>{{ e.title or '(Untitled)' }}</td><td>{{ e.start }}</td></tr>
 {% endfor %}</tbody></table></div>{% endif %}
-{% if value.total>100 %}<p class="dim muted">Showing the first 100 operations. Shorten the window if you need a smaller preview.</p>{% endif %}
+{% if value.writes > value.write_limit %}<p class="notice alert">This preview includes {{ value.writes }} writes, above the manual limit of {{ value.write_limit }}. Shorten the sync window and preview again before applying.</p>
+{% elif value.preview_count > value.entries|length %}<p class="dim muted">All calendar writes are shown. Some link-only records are omitted.</p>{% endif %}
 {% if value.held %}<details><summary>Items needing review</summary><ul>
 {% for e in value.held %}<li>{{ (e.title ~ ': ') if e.title else '' }}{{ e.reason }}</li>{% endfor %}</ul></details>{% endif %}
 {% if p.fresh and p.is_bci and ((value.bci_choices and value.bci_orders) or value.bci_delete_reviews) %}
@@ -170,7 +171,7 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 <button class="ghost">Preview these selections</button>
 </form></details>
 {% endif %}
-{% if p.fresh %}
+{% if p.fresh and value.writes <= value.write_limit %}
 <form method="post" action="{{ url_for('calendar_sync.pair_action',p=p.id,action='apply') }}">{{ token() }}
 <input type="hidden" name="plan" value="{{ value.fingerprint }}"><button>Apply reviewed plan</button></form>
 {% endif %}

@@ -298,13 +298,15 @@ def run(db, row, *, apply, expected, auto):
     try:
         remote = c.clients(row, c.configuration())
         ops, held, exclusions, skipped, examples = plan(db, row, remote)
+        limit=c.write_limit()
         info = dict(
             fingerprint=c.digest([[row[k] for k in ('a_identity','b_identity','c_identity','title_prefix',
                                                       'title_suffix','origin_affixes','a_copy_policy','b_copy_policy','c_copy_policy')],
                                   [op.fingerprint() for op in ops]]),
-            total=len(ops), writes=sum(op.kind != 'record' for op in ops),
+            total=len(ops), writes=sum(op.kind in c.WRITE_KINDS for op in ops),
+            write_limit=limit, preview_count=len(ops),
             entries=[dict(op=o.kind, side=o.side, dest_side=o.dest_side, title=o.payload['title'],
-                          start=o.payload['start']) for o in ops[:100]],
+                          start=o.payload['start']) for o in c.visible_operations(ops,limit)],
             held=[{k:v for k,v in h.items() if k!='history_title'} for h in held[:35]],
             held_count=len(held), excluded=sum(exclusions.values()))
         if not apply:
@@ -312,8 +314,7 @@ def run(db, row, *, apply, expected, auto):
         history.planned(db, run_id, ops, held, exclusions, skipped, examples)
         if not auto and info['fingerprint'] != expected:
             raise SyncError('The plan changed since your preview. Review a new preview before syncing.')
-        if info['writes'] > (25 if auto else 100):
-            raise SyncError('Write limit exceeded. Reduce the sync window before applying.')
+        c.require_write_limit(ops,auto)
         confirmed = {}
         for op in ops:
             for side, guard in op.guards:

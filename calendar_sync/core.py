@@ -559,9 +559,40 @@ def fingerprint(ops,rules):
                           op.target.value if op.target else None,op.marker,op.payload,op.stamp,op.copy_side,op.busy_only,
                           op.source.blocks_time,op.target.blocks_time if op.target else None) for op in ops]])
 
+WRITE_KINDS=frozenset(('create','update','mask','delete'))
+
+def write_limit(auto=False):
+    key,default,ceiling=('SYNC_AUTO_WRITE_LIMIT',200,200) if auto else ('SYNC_MANUAL_WRITE_LIMIT',200,500)
+    try:
+        limit=int(os.getenv(key,str(default)))
+    except ValueError:
+        limit=0
+    if not 1<=limit<=ceiling:
+        raise SyncError(f'{key} must be a whole number from 1 to {ceiling}.')
+    return limit
+
+def require_write_limit(ops,auto):
+    count=sum(op.kind in WRITE_KINDS for op in ops)
+    limit=write_limit(auto)
+    if count>limit:
+        mode='Automatic' if auto else 'Manual'
+        raise SyncError(f'{mode} write limit exceeded: {count} planned, {limit} allowed. Shorten the sync window and preview again.')
+    if auto and sum(op.kind=='delete' for op in ops)>25:
+        raise SyncError('Automatic deletion limit exceeded: more than 25 deletes. Review a manual preview instead.')
+
+def visible_operations(ops,limit):
+    # Put all calendar writes ahead of bookkeeping so a permitted batch never
+    # exceeds the number of calendar writes that can be seen before apply.
+    visible=[o for o in ops if o.kind in WRITE_KINDS][:limit]
+    visible.extend(o for o in ops if o.kind in ('record','recover'))
+    return visible[:limit]
+
 def summary(ops,held,excluded,rules):
-    return {'fingerprint':fingerprint(ops,rules),'total':len(ops),'writes':sum(r.kind in ('create','update','mask') for r in ops),
-            'entries':[{'op':r.kind,'side':r.side,'title':r.payload['title'],'start':r.payload['start']} for r in ops[:100]],
+    limit=write_limit()
+    visible=visible_operations(ops,limit)
+    return {'fingerprint':fingerprint(ops,rules),'total':len(ops),'writes':sum(r.kind in WRITE_KINDS for r in ops),
+            'write_limit':limit, 'preview_count':len(ops),
+            'entries':[{'op':r.kind,'side':r.side,'title':r.payload['title'],'start':r.payload['start']} for r in visible],
             'held':[{k:v for k,v in x.items() if k!='history_title'} for x in held[:35]],
             'held_count':len(held),'excluded':excluded}
 
@@ -604,8 +635,7 @@ def run(pair_id,*,apply=False,expected=None,auto=False,bci_choices=None,bci_dele
             history.planned(c,run_id,ops,held,exclusions,skipped,skipped_examples)
             if not auto and info['fingerprint']!=expected:
                 raise SyncError('The plan changed since your preview. Review a new preview before syncing.')
-            if apply and info['writes']>(25 if auto else 100):
-                raise SyncError('Write limit exceeded. Reduce the sync window or prepare the calendars before applying.')
+            require_write_limit(ops,auto)
             done=0
             for k,s,x,y,m,payload,stamp,copy_side,busy_only in ops:
                 src,dest=remote[s],remote[other(s)]
