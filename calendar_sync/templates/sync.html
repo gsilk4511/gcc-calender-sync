@@ -152,7 +152,7 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 {% if value.writes > value.write_limit %}<p class="notice alert">This preview includes {{ value.writes }} writes, above the manual limit of {{ value.write_limit }}. Shorten the sync window and preview again before applying.</p>
 {% elif value.preview_count > value.entries|length %}<p class="dim muted">All calendar writes are shown. Some link-only records are omitted.</p>{% endif %}
 {% if value.held %}<details><summary>Items needing review</summary><ul>
-{% for e in value.held %}<li>{{ (e.title ~ ': ') if e.title else '' }}{{ e.reason }}</li>{% endfor %}</ul></details>{% endif %}
+{% for e in value.held %}<li>{% if e.calendar %}<strong>{{ p.names[e.calendar] }}:</strong> {% endif %}{{ (e.title ~ ': ') if e.title else '' }}{{ e.reason }}</li>{% endfor %}</ul></details>{% endif %}
 {% if p.fresh and (value.bci_relinks or value.bci_manual_relinks or value.bci_unmatched_relinks) %}
 <details class="pair-settings"><summary>Review and link existing copies</summary>
 <p class="dim muted">Link only when these are the same appointment. This saves the link without writing to either calendar. Automatic sync pauses after linking. Preview again before making any calendar changes.</p>

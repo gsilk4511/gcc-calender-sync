@@ -148,6 +148,12 @@ def merged_crew_body(body,names,*,remove=False):
     return {'contentType':'HTML' if mode=='html' else 'Text','content':updated}
 
 
+# Every bridge writer allocates its Outlook transaction IDs with uuid4().hex.
+# Graph also returns transaction IDs supplied by *other* clients. Their mere
+# presence is not evidence that an event is a copy managed by this bridge.
+OUTLOOK_COPY_TOKEN = re.compile(r'[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}')
+
+
 class Graph(OAuth):
     ambiguous_create_hold = True
     origin = 'https://graph.microsoft.com'
@@ -176,6 +182,8 @@ class Graph(OAuth):
 
     def parse(self, x):
         value = None
+        transaction=x.get('transactionId')
+        marker=transaction if isinstance(transaction,str) and OUTLOOK_COPY_TOKEN.fullmatch(transaction) else ''
         if (x.get('type') == 'singleInstance' and isinstance(x.get('attendees'), list)
             and not x['attendees'] and not x.get('recurrence') and x.get('isCancelled') is False
             and x.get('isOnlineMeeting') is False and x.get('isOrganizer') is True and x.get('sensitivity') == 'normal' and informative(x)):
@@ -194,7 +202,7 @@ class Graph(OAuth):
                 elif start.time() == end.time() == datetime.min.time():
                     start, end = start.date(), end.date()
                 else:
-                    return Event(x['id'], None, resource_version(x), x.get('transactionId') or '', skip_reason='Unsupported event times')
+                    return Event(x['id'], None, resource_version(x), marker, skip_reason='Unsupported event times')
             value = normalized(x.get('subject'), start, end, all_day=x.get('isAllDay', False),
                                location=(x.get('location') or {}).get('displayName'))
         availability=x.get('showAs')
@@ -203,7 +211,7 @@ class Graph(OAuth):
                 'Recurring event' if x.get('recurrence') or x.get('type') in ('seriesMaster','occurrence','exception') else
                 'Meeting or guest event' if x.get('attendees') or x.get('isOnlineMeeting') or x.get('isOrganizer') is False else
                 'Unsupported event or missing information')
-        return Event(x['id'], value, resource_version(x), x.get('transactionId') or '',
+        return Event(x['id'], value, resource_version(x), marker,
                      False if availability=='free' else True if availability in ('busy','oof','tentative','workingElsewhere') else None,
                      reason if value is None else '')
 

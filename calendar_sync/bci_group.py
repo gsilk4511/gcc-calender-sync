@@ -338,10 +338,10 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
             if c.valid(e):
                 similar[s][c.coarse(e)].add(e.id)
 
-    def hold(reason,e=None):
+    def hold(reason,e=None,calendar=None):
         # No crew names, work order identifiers or private event bodies in history.
         title=e.value['title'] if c.valid(e) else ''
-        held.append({'reason':reason,'title':title,'history_title':title})
+        held.append({'reason':reason,'title':title,'history_title':title,'calendar':calendar})
 
     def make(kind,source,dest,family,payload,src=None,target=None,**extra):
         return Op(kind,source,dest,family,payload,src,target,**extra)
@@ -352,7 +352,7 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
             if not eligible(e) or e.id in recognized[s]:
                 continue
             if e.marker:
-                hold('A previously copied appointment has no matching link.',e)
+                hold('A previously copied appointment has no matching link.',e,calendar=s)
             else:
                 candidates[s,e.id]=None
 

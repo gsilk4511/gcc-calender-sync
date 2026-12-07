@@ -370,6 +370,31 @@ class TestBCI(unittest.TestCase):
         self.assertEqual(self.busy.events['source'].marker,'old-copy')
         self.assertEqual(len(self.busy.events),2)
 
+    def test_native_syncro_appointment_with_foreign_outlook_token_syncs(self):
+        self.enable_outlook_second()
+        graph=Graph(self.config['second'])
+        raw=dict(id='original',subject='New Syncro appointment',
+                 start={'dateTime':'2026-12-08T14:00:00.0000000','timeZone':'UTC'},
+                 end={'dateTime':'2026-12-08T15:00:00.0000000','timeZone':'UTC'},
+                 isAllDay=False,location={'displayName':'Office'},attendees=[],isCancelled=False,
+                 isOnlineMeeting=False,isOrganizer=True,sensitivity='normal',
+                 type='singleInstance',changeKey='v1',showAs='busy')
+        self.busy.events['original']=graph.parse({**raw,'transactionId':'7E163156-7762-4BEB-A1C6-729EA81755A7'})
+        local='7e16315677624beba1c6729ea81755a7'
+        self.busy.events['old-copy']=graph.parse({**raw,'id':'old-copy','subject':'Earlier copy',
+                                                'transactionId':local})
+        private=graph.parse({**raw,'id':'private','sensitivity':'private','transactionId':'foreign-id'})
+        self.busy.events['private']=private
+        self.assertIsNone(private.value)
+        self.assertEqual(self.busy.events['old-copy'].marker,local)
+        preview=core.run(self.p)
+        self.assertEqual(preview['writes'],1)
+        self.assertEqual([(h['title'],h['calendar']) for h in preview['held']],[('Earlier copy','b')])
+        self.sync()
+        self.sync()
+        self.assertEqual({e.value['title'] for e in self.bci.events.values()},{'New Syncro appointment'})
+        self.assertEqual({e.value['title'] for e in self.dispatch.events.values()},{'[GCC] New Syncro appointment'})
+
     def test_adoption_cannot_approve_private_pending_or_similar_target(self):
         self.enable_outlook_second()
         self.busy.events['private']=Event('private',None,'1','private-mark',skip_reason='Private or restricted event')

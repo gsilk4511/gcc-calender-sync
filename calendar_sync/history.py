@@ -39,7 +39,8 @@ def planned(c,id,ops,held,exclusions,skipped,skipped_examples):
     reasons=Counter('Held: '+x['reason'] for x in held)
     reasons.update({'Skipped: '+k:v for k,v in (exclusions+skipped).items()})
     items=[{'kind':o.kind,'side':o.side,'dest_side':getattr(o,'dest_side',None),'title':clean_title(o.payload['title'])} for o in ops[:100]]
-    items.extend({'kind':'held','title':clean_title(x['history_title']),'reason':x['reason']} for x in held[:35])
+    items.extend({'kind':'held','title':clean_title(x['history_title']),'reason':x['reason'],
+                  'calendar':x.get('calendar')} for x in held[:35])
     items.extend({'kind':'skipped','title':clean_title(title),'reason':reason}
                  for reason,title in skipped_examples[:35])
     c.execute('update sync_run_history set planned=?,held=?,skipped=?,entries_json=?,reasons_json=? where id=?',
