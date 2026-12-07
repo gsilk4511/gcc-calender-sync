@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from flask import (Blueprint, abort, current_app, flash, redirect, render_template,
                    request, session, url_for)
-from . import core, connections
+from . import core, connections, microsoft
 from .providers import SyncError
 
 bp=Blueprint('calendar_sync',__name__,url_prefix='/sync',template_folder='templates')
@@ -227,7 +227,7 @@ def edit_connection(key):
         connection=core.configuration().get(key)
     except SyncError as e:
         return render_connections(notice=str(e),status=400)
-    if not connection or not connection.get('_managed'):
+    if not connection or not connection.get('_managed') or connection.get('auth')=='delegated':
         abort(404)
     kind=connection['kind']
     if request.method=='GET':
@@ -262,6 +262,73 @@ def connection_action(key,action):
         LOG.warning('Connection check failed (%s)',type(e).__name__)
         flash('Provider validation failed. Check the calendar ID, credentials and access grants.')
     return redirect(url_for('calendar_sync.list_connections'))
+
+def microsoft_owner():
+    return session.get('microsoft_owner')
+
+@bp.get('/microsoft')
+def microsoft_home():
+    if not microsoft_owner():
+        session['microsoft_owner']=secrets.token_urlsafe(32)
+    pending=microsoft.current(session.get('microsoft_pending'),microsoft_owner())
+    tenant,client=microsoft.preset()
+    return render_template('microsoft.html',accounts=microsoft.public_accounts(),pending=pending,
+                           fixed_tenant=tenant,fixed_client=client,sign_in=microsoft.SIGN_IN)
+
+@bp.post('/microsoft/<any(begin,finish,cancel):action>')
+def microsoft_sign_in(action):
+    owner=microsoft_owner()
+    if not owner:
+        abort(400)
+    try:
+        if action=='begin':
+            session['microsoft_pending']=microsoft.begin(owner,request.form.get('tenant_id',''),
+                                                        request.form.get('client_id',''))
+        elif action=='finish':
+            account=microsoft.exchange(session.get('microsoft_pending'),owner)
+            if account:
+                session.pop('microsoft_pending',None)
+                flash('Microsoft connected. Choose a calendar to add.')
+                return redirect(url_for('calendar_sync.microsoft_calendars',account=account))
+            flash('Microsoft is still waiting. Finish sign-in on the Microsoft page, then try again.')
+        else:
+            microsoft.cancel(session.pop('microsoft_pending',None),owner)
+            flash('Sign-in cancelled.')
+    except SyncError as e:
+        flash(str(e))
+    return redirect(url_for('calendar_sync.microsoft_home'))
+
+@bp.route('/microsoft/<account>/calendars',methods=['GET','POST'])
+def microsoft_calendars(account):
+    accounts=microsoft.public_accounts()
+    connected=accounts.get(account)
+    if not connected:
+        abort(404)
+    try:
+        if request.method=='POST':
+            microsoft.add_calendar(account,request.form.get('calendar_id',''),
+                                   request.form.get('label','').strip(),
+                                   request.form.get('timezone','America/New_York'),
+                                   request.form.get('windows_timezone','Eastern Standard Time'))
+            flash('Outlook calendar added. Return to sync pairs to pair it.')
+            return redirect(url_for('calendar_sync.list_connections'))
+        available=microsoft.calendars(account)
+    except SyncError as e:
+        flash(str(e))
+        return redirect(url_for('calendar_sync.microsoft_home'))
+    return render_template('microsoft.html',accounts=accounts,connected=connected,
+                           account=account,available=available)
+
+@bp.post('/microsoft/<account>/disconnect')
+def microsoft_disconnect(account):
+    try:
+        if request.form.get('confirm')!='yes':
+            raise SyncError('Confirm that you want to remove this account’s saved sign-in.')
+        microsoft.disconnect(account)
+        flash('Saved Microsoft sign-in removed from this app. No calendar events were changed.')
+    except SyncError as e:
+        flash(str(e))
+    return redirect(url_for('calendar_sync.microsoft_home'))
 
 @bp.post('/pairs')
 def add():

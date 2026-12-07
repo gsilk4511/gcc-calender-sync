@@ -29,6 +29,16 @@ Provider secrets entered here are encrypted with Fernet, never shown again, and 
 - For **CalDAV**, add the exact final server hostname to the comma-separated `SYNC_CALDAV_ALLOWED_HOSTS` before using the GUI form. GUI connections must use an approved HTTPS port 443 collection. Follow the provider’s documented canonical collection URL.
 - The mounted `calendars.json` is optional. Its connections remain available and appear as read-only in this page. Don’t add a second configuration for the very same calendar. Only unpaired dashboard-managed connections can be removed. The legacy Helcim feed and its credentials are separate.
 
+## Microsoft sign-in and calendar picker
+
+Under **Connections → Connect Microsoft or add Outlook calendars**, start sign-in, open the official Microsoft page with the short code, and return to click **I’ve signed in**. The app saves one encrypted refresh token per signed-in account. The picker shows the calendar name, owner, and whether it can be edited. Add calendars from that list without supplying per-calendar credentials. Read-only calendars cannot be added. Shared calendars must already appear in the signed-in account’s Outlook calendar list; the app uses recipient-context IDs when accessing them. It cannot browse everyone’s mailbox just because the operator is a tenant admin.
+
+Microsoft requires an **existing Entra app registration** once. Under **Authentication**, configure the registration as a public client suitable for device sign-in, with Microsoft Graph **delegated** permissions `User.Read`, `Calendars.ReadWrite`, and `Calendars.ReadWrite.Shared`; the OAuth request also includes `offline_access`. This sign-in does not use a client secret. Grant consent only for the intended app and according to tenant policy. If your organization blocks device-code sign-in, do not weaken its policy to make it work. Use the separately supported manual app-only connection route or plan an authorization-code flow hosted at a private HTTPS callback.
+
+Preset `SYNC_MICROSOFT_CLIENT_ID` and `SYNC_MICROSOFT_TENANT_ID` in Portainer to hide both ID fields. A pre-registered multi-tenant app can omit the tenant preset; consent provisions an Enterprise Application in the signing organization, but never creates the publisher’s registration. If the signing account cannot resolve its tenant through Microsoft Graph, enter the actual tenant GUID. Verify the app name on Microsoft’s approval page, and never share the one-time code. Signing in to Microsoft does not require the app’s separate HTTP credential-entry override: Microsoft handles the password and tokens over HTTPS.
+
+References: [Device sign-in](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code), [list calendars](https://learn.microsoft.com/en-us/graph/api/user-list-calendars?view=graph-rest-1.0), [app registrations versus Enterprise Applications](https://learn.microsoft.com/en-us/entra/identity-platform/app-objects-and-service-principals).
+
 ## Get access to the calendars
 
 | Platform | Operator setup |

@@ -64,18 +64,19 @@ form.inline{display:inline}.danger{color:#86302f}.section-break{margin-top:22px}
 <h2>Add a calendar</h2>
 <p class="muted">Choose a provider, enter the account and calendar details, then test access before you pair it.</p>
 {% if not secure_setup %}<p class="notice warning">Use HTTPS to enter credentials. The UI will not accept secrets over HTTP unless the operator explicitly opts in for an isolated LAN or VPN.</p>{% endif %}
-<div class="row">{% for k,name in kinds.items() %}<a class="button" href="{{ url_for('calendar_sync.new_connection',kind=k) }}">{{ name }}</a>{% endfor %}</div>
+<div class="row"><a class="button" href="{{ url_for('calendar_sync.microsoft_home') }}">Connect Microsoft or add Outlook calendars</a>
+{% for k,name in kinds.items() %}<a class="button" href="{{ url_for('calendar_sync.new_connection',kind=k) }}">{{ 'Outlook (manual app credentials)' if k=='outlook' else name }}</a>{% endfor %}</div>
 </section>
 <h2>Saved connections</h2>
 {% if not records %}<p class="muted">No calendars configured yet.</p>{% endif %}
 {% for k,c in records.items() %}
 <article>
 <div class="row"><h3>{{ c.get('label',k) }}</h3><span class="pill right">{{ kinds[c.kind] }}</span></div>
-<p class="muted">{{ k }} · {{ 'Dashboard-managed' if c.get('_managed') else 'From config file (read-only here)' }}</p>
+<p class="muted">{{ k }} · {{ 'Signed in with Microsoft' if c.get('auth')=='delegated' else ('Dashboard-managed' if c.get('_managed') else 'From config file (read-only here)') }}</p>
 <div class="row">
 <form class="inline" method="post" action="{{ url_for('calendar_sync.connection_action',key=k,action='test') }}">{{ csrf() }}<button>Test read access</button></form>
 {% if c.get('_managed') %}
-<a class="button" href="{{ url_for('calendar_sync.edit_connection',key=k) }}">Edit connection</a>
+{% if c.get('auth')!='delegated' %}<a class="button" href="{{ url_for('calendar_sync.edit_connection',key=k) }}">Edit connection</a>{% endif %}
 <details><summary class="danger">Remove…</summary><form method="post" action="{{ url_for('calendar_sync.connection_action',key=k,action='remove') }}">{{ csrf() }}
 <label class="inline"><input type="checkbox" name="confirm" value="yes" required> Remove this saved connection</label>
 <button class="danger">Remove</button></form></details>

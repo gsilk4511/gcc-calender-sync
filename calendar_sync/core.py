@@ -23,6 +23,8 @@ create table if not exists links(
  primary key(pair,a), unique(pair,b));
 create table if not exists connections(
  key text primary key, public_json text not null, sealed blob not null);
+create table if not exists microsoft_accounts(
+ key text primary key, public_json text not null, sealed blob not null);
 create table if not exists pending(
  pair integer not null, side text not null, source text not null, marker text not null,
  primary key(pair,side,source));
@@ -101,6 +103,9 @@ def provider_for(key,public):
     profile=json.loads(row['public_json'])
     if profile!={k:v for k,v in public.items() if k!='_managed'}:
         raise SyncError('This connection changed. Refresh and try again.')
+    if profile.get('auth')=='delegated':
+        from .microsoft import DelegatedGraph
+        return DelegatedGraph(profile)
     if profile['kind']=='caldav':
         connections.verify_caldav_host(profile['url'])
     secrets=connections.open_secret(db_path(),profile,row['sealed'])
@@ -108,6 +113,9 @@ def provider_for(key,public):
 
 def in_pair(c,key):
     return bool(c.execute('select 1 from pairs where a=? or b=?',(key,key)).fetchone())
+
+def has_secrets(c):
+    return c.execute('select 1 from connections where length(sealed)>0 union all select 1 from microsoft_accounts limit 1').fetchone() is not None
 
 def save_connection(kind,form,existing_key=None):
     with exclusive(),db() as c:
@@ -117,6 +125,8 @@ def save_connection(kind,form,existing_key=None):
             if not old:
                 raise SyncError('Only dashboard-managed connections can be edited here.')
             before=json.loads(old['public_json'])
+            if before.get('auth')=='delegated':
+                raise SyncError('Reconnect Microsoft through the sign-in flow to update credentials.')
             if before['kind']!=kind:
                 raise SyncError('The provider cannot be changed on an existing connection.')
             key=existing_key
@@ -136,7 +146,7 @@ def save_connection(kind,form,existing_key=None):
         supplied=all(form.get(name,'').strip() for name,*_ in connections.SECRETS[kind])
         previous=connections.open_secret(db_path(),before,old['sealed']) if old and not supplied else None
         private=connections.submitted_secrets(kind,form,previous=previous)
-        first=c.execute('select 1 from connections limit 1').fetchone() is None
+        first=not has_secrets(c)
         token=connections.seal(db_path(),public,private,create=first)
         c.execute('insert into connections values(?,?,?) on conflict(key) do update set public_json=excluded.public_json,sealed=excluded.sealed',
                   (key,serialize(public),token))

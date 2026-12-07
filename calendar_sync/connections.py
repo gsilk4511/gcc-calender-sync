@@ -154,7 +154,8 @@ def open_secret(db_path,public,encrypted):
         if data['subject']!={k:v for k,v in public.items() if k!='label'}:
             raise ValueError
         values=data['values']
-        if not all(isinstance(values.get(k),str) and values[k] for k,*unused in SECRETS[public['kind']]):
+        keys=('refresh_token',) if public['kind']=='microsoft-account' else tuple(k for k,*_ in SECRETS[public['kind']])
+        if not all(isinstance(values.get(k),str) and values[k] for k in keys):
             raise ValueError
         return values
     except (InvalidToken,ValueError,TypeError,KeyError):

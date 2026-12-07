@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Microsoft sign-in · GCC Calendar Sync</title>
+<style>
+:root{color-scheme:light;--navy:#142538;--text:#1c3247;--muted:#53687d;--line:#dce4eb;--blue:#155baa;--bg:#f3f7fb}
+*{box-sizing:border-box}body{background:var(--bg);font:16px/1.45 system-ui,sans-serif;color:var(--text);margin:0}
+header{background:var(--navy);color:white;padding:24px 5%;display:flex;align-items:center;justify-content:space-between;gap:10px}
+main{max-width:980px;margin:auto;padding:28px 18px}header a{color:white}
+section,.notice{background:#fff;border:1px solid var(--line);border-radius:12px;padding:20px;margin:0 0 16px}
+h1,h2,h3,p{margin:0 0 10px}h1{font-size:24px}h2{font-size:20px}h3{font-size:17px}
+.muted,small{color:var(--muted)}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+button,a.button{background:white;color:var(--blue);border:1px solid #a9bfd4;border-radius:7px;padding:9px 13px;text-decoration:none;font:600 14px system-ui;cursor:pointer;display:inline-block}
+button.primary,a.primary{background:var(--blue);border-color:var(--blue);color:white}.code{font:bold 24px ui-monospace,monospace;letter-spacing:.10em}
+label.stack{display:block;font-weight:600;margin-bottom:12px}label.stack input,label.stack select{
+display:block;width:100%;border:1px solid #9aafc4;border-radius:7px;padding:9px;margin-top:4px;font:inherit}
+table{border-collapse:collapse;width:100%;margin:14px 0}th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line)}
+td,select{overflow-wrap:anywhere}.scroller{overflow:auto}
+</style>
+</head>
+<body>
+<header><h1>Microsoft calendar connection</h1><a href="{{ url_for('calendar_sync.list_connections') }}">Back to Connections</a></header>
+<main>
+{% macro csrf() %}<input type="hidden" name="csrf" value="{{ session.csrf }}">{% endmacro %}
+{% for message in get_flashed_messages() %}<p class="notice" role="status">{{ message }}</p>{% endfor %}
+{% if connected %}
+<section>
+<h2>Calendars for {{ connected.label }}</h2>
+<p class="muted">{{ connected.mailbox }} · Only calendars with edit access can be added.</p>
+{% if available %}
+<div class="scroller"><table><thead><tr><th>Calendar</th><th>Owner</th><th>Access</th></tr></thead><tbody>
+{% for id,cal in available.items() %}<tr><td>{{ cal.name }}</td><td>{{ cal.owner or 'Owner not reported' }}</td><td>{{ 'Can edit' if cal.can_edit else 'Read-only' }}</td></tr>{% endfor %}
+</tbody></table></div>
+{% if available.values()|selectattr('can_edit')|list %}
+<form method="post">{{ csrf() }}
+<label class="stack">Calendar<select name="calendar_id" required>
+<option value="" selected disabled>Choose a calendar you can edit</option>
+{% for id,cal in available.items() %}{% if cal.can_edit %}<option value="{{ id }}">{{ cal.name }} · {{ cal.owner or 'Owner not reported' }}</option>{% endif %}{% endfor %}
+</select></label>
+<label class="stack">Display name (optional)<input name="label" maxlength="80" placeholder="Use the Outlook calendar name"></label>
+<label class="stack">IANA time zone<input name="timezone" value="America/New_York" required maxlength="80"></label>
+<label class="stack">Microsoft time zone<input name="windows_timezone" value="Eastern Standard Time" required maxlength="120"></label>
+<button class="primary">Add selected calendar</button>
+</form>
+{% else %}<p>No calendars with edit access appeared.</p>{% endif %}
+{% else %}<p>No calendars were returned. Shared calendars must already be added to this account’s Outlook calendar list.</p>{% endif %}
+</section>
+{% else %}
+<section>
+{% if pending %}
+<h2>Finish signing in at Microsoft</h2>
+<p>Copy this one-time code, then open Microsoft. Check that the app name is the one you expected before consenting. Never share the code.</p>
+<p class="code">{{ pending.code }}</p>
+<div class="row">
+<a class="button primary" href="{{ sign_in }}" target="_blank" rel="noopener noreferrer">Open Microsoft sign-in</a>
+<form method="post" action="{{ url_for('calendar_sync.microsoft_sign_in',action='finish') }}">{{ csrf() }}<button>I’ve signed in</button></form>
+<form method="post" action="{{ url_for('calendar_sync.microsoft_sign_in',action='cancel') }}">{{ csrf() }}<button>Cancel</button></form>
+</div>
+{% else %}
+<h2>Connect a work or school account</h2>
+<p>You’ll sign in on Microsoft’s site. This app never asks for your Microsoft password.</p>
+<form method="post" action="{{ url_for('calendar_sync.microsoft_sign_in',action='begin') }}">{{ csrf() }}
+{% if not fixed_tenant %}
+<label class="stack">Directory (tenant) ID{% if fixed_client %} (optional for a multi-tenant app){% endif %}<input name="tenant_id" {% if not fixed_client %}required{% endif %} maxlength="36" placeholder="Microsoft Entra directory ID"></label>
+{% endif %}
+{% if not fixed_client %}
+<label class="stack">Application (client) ID<input name="client_id" required maxlength="36" placeholder="Microsoft Entra app ID"></label>
+<p class="muted">Use an existing Entra public-client app with delegated calendar access. A client secret is not needed.</p>
+{% endif %}
+<button class="primary">Sign in with Microsoft</button>
+</form>
+{% endif %}
+</section>
+<h2>Connected accounts</h2>
+{% if not accounts %}<p class="muted">No Microsoft accounts connected yet.</p>{% endif %}
+{% for k,a in accounts.items() %}
+<section><h3>{{ a.label }}</h3><p class="muted">{{ a.mailbox }}</p>
+<div class="row"><a class="button primary" href="{{ url_for('calendar_sync.microsoft_calendars',account=k) }}">Add calendars</a>
+<details><summary>Disconnect…</summary><form method="post" action="{{ url_for('calendar_sync.microsoft_disconnect',account=k) }}">{{ csrf() }}
+<label><input type="checkbox" name="confirm" value="yes" required> Remove the saved sign-in</label> <button>Disconnect</button></form></details></div>
+</section>
+{% endfor %}
+{% endif %}
+</main></body></html>
