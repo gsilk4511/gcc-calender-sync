@@ -24,7 +24,7 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 <body>
 <header>
  <div><h1>Calendar Sync</h1><p>Granite City Cyber · two-way calendar bridge</p></div>
- {% if not login %}<form method="post" action="{{ url_for('calendar_sync.logout') }}"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button class="ghost">Sign out</button></form>{% endif %}
+ {% if internal %}<span class="pill" style="color:#142538">Internal access</span>{% elif not login %}<form method="post" action="{{ url_for('calendar_sync.logout') }}"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button class="ghost">Sign out</button></form>{% endif %}
 </header>
 <main>
 {% macro token() %}<input type="hidden" name="csrf" value="{{ session.csrf }}">{% endmacro %}

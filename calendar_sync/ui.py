@@ -1,5 +1,7 @@
 """Authenticated, private UI for pairing, previewing and enabling two-way sync."""
 import hmac
+import ipaddress
+import re
 import logging
 import os
 import secrets
@@ -7,8 +9,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from urllib.parse import urlsplit
 
-from flask import (Blueprint, abort, flash, redirect, render_template,
+from flask import (Blueprint, abort, current_app, flash, redirect, render_template,
                    request, session, url_for)
 from . import core
 from .providers import SyncError
@@ -24,24 +27,93 @@ LAST_PREVIEW=600
 def eq(a,b):
     return hmac.compare_digest(str(a).encode('utf-8'),str(b).encode('utf-8'))
 
+LOCAL_RANGES=tuple(ipaddress.ip_network(net) for net in (
+    '127.0.0.0/8','::1/128','10.0.0.0/8','172.16.0.0/12','192.168.0.0/16','fc00::/7'))
+PROXY_HEADERS=('Forwarded','Via','X-Forwarded-For','X-Forwarded-Host','X-Forwarded-Proto',
+               'X-Real-IP','CF-Connecting-IP','True-Client-IP','X-Original-Forwarded-For')
+
+def host_key(host):
+    value=host.strip().lower().rstrip('.')
+    if value.startswith('[') and value.endswith(']'):
+        value=value[1:-1]
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        if not re.fullmatch(r'[a-z0-9][a-z0-9.-]{0,252}',value):
+            raise ValueError('Invalid internal hostname') from None
+        return value
+
+def internal_settings():
+    ranges=tuple(ipaddress.ip_network(item.strip()) for item in
+                 os.getenv('SYNC_UI_ALLOWED_CIDRS','127.0.0.1/32,::1/128').split(','))
+    if not all(any(net.version==private.version and net.subnet_of(private)
+                   for private in LOCAL_RANGES) for net in ranges):
+        raise ValueError('Non-private range')
+    hosts=frozenset(host_key(item) for item in
+                    os.getenv('SYNC_UI_ALLOWED_HOSTS','localhost,127.0.0.1,::1').split(','))
+    return ranges,hosts
+
 def configure(app):
     password=os.getenv('SYNC_UI_PASSWORD','')
     key=os.getenv('SYNC_SESSION_KEY','')
-    if not password and not key:
+    mode=os.getenv('SYNC_UI_MODE','').strip().lower()
+    if not mode:
+        mode='password' if password or key else 'off'
+    if mode=='off':
         return
-    if len(password)<16 or len(key)<32:
-        LOG.warning('Sync dashboard disabled: set a dedicated password and session key of sufficient length.')
+    if mode=='internal':
+        try:
+            ranges,hosts=internal_settings()
+        except ValueError:
+            LOG.warning('Sync dashboard disabled: invalid LAN address or host allowlist.')
+            return
+        if not key:
+            key=secrets.token_urlsafe(48)
+        if len(key)<32:
+            LOG.warning('Sync dashboard disabled: optional session key must be at least 32 characters.')
+            return
+        app.config.update(SYNC_ALLOWED_NETWORKS=ranges,SYNC_ALLOWED_HOSTS=hosts)
+    elif mode=='password':
+        if len(password)<16 or len(key)<32:
+            LOG.warning('Sync dashboard disabled: set a dedicated password and session key of sufficient length.')
+            return
+    else:
+        LOG.warning('Sync dashboard disabled: unknown access mode.')
         return
-    app.config.update(SECRET_KEY=key,SESSION_COOKIE_HTTPONLY=True,
+    app.config.update(SYNC_UI_ACCESS=mode,SECRET_KEY=key,SESSION_COOKIE_HTTPONLY=True,
                       SESSION_COOKIE_SECURE=os.getenv('SYNC_INSECURE_LOCAL_HTTP')!='1',
                       SESSION_COOKIE_SAMESITE='Strict',SESSION_COOKIE_NAME='gcc_sync_session',
                       SESSION_COOKIE_PATH='/sync',PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
                       MAX_CONTENT_LENGTH=65536)
     app.register_blueprint(bp)
 
+def allowed_internal_request():
+    if any(header in request.headers for header in PROXY_HEADERS):
+        return False
+    try:
+        client=ipaddress.ip_address(request.remote_addr or '')
+        if isinstance(client,ipaddress.IPv6Address) and client.ipv4_mapped:
+            client=client.ipv4_mapped
+        parsed=urlsplit('//'+request.host)
+        if not parsed.hostname or parsed.username or parsed.password or parsed.path or parsed.query or parsed.fragment:
+            return False
+        host=host_key(parsed.hostname)
+    except ValueError:
+        return False
+    return host in current_app.config['SYNC_ALLOWED_HOSTS'] and any(
+        client in net for net in current_app.config['SYNC_ALLOWED_NETWORKS'])
+
 @bp.before_request
 def access():
-    if request.endpoint!='calendar_sync.login' and not session.get('operator'):
+    if current_app.config['SYNC_UI_ACCESS']=='internal':
+        if not allowed_internal_request():
+            abort(403)
+        if request.endpoint in ('calendar_sync.login','calendar_sync.logout'):
+            abort(404)
+        if request.method=='GET' and not session.get('csrf'):
+            session.permanent=True
+            session['csrf']=secrets.token_urlsafe(32)
+    elif request.endpoint!='calendar_sync.login' and not session.get('operator'):
         return redirect(url_for('calendar_sync.login'))
     if request.method=='POST':
         token=session.get('csrf')
@@ -113,7 +185,8 @@ def home():
         job=p['job']
         p['fresh']=(job.get('mode')=='preview' and job.get('value')
                     and time.monotonic()-job.get('finished',0)<LAST_PREVIEW)
-    return render_template('sync.html',pairs=pairs,calendars=config)
+    return render_template('sync.html',pairs=pairs,calendars=config,
+                           internal=current_app.config['SYNC_UI_ACCESS']=='internal')
 
 @bp.post('/pairs')
 def add():

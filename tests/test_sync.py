@@ -179,7 +179,7 @@ class WebTest(unittest.TestCase):
         cfg.write_text(json.dumps({k:dict(kind='google',calendar_id=f'{k}@example.com',
             client_id='placeholder',secret_env='FAKE',refresh_token_env='FAKE') for k in ('first','second')}))
         p=patch.dict(os.environ,{'SYNC_DB':self.tmp.name+'/db','SYNC_CALENDARS_FILE':str(cfg),
-            'SYNC_UI_PASSWORD':'private-test-password','SYNC_SESSION_KEY':'s'*48,
+            'SYNC_UI_MODE':'password','SYNC_UI_PASSWORD':'private-test-password','SYNC_SESSION_KEY':'s'*48,
             'SYNC_INSECURE_LOCAL_HTTP':'1','BRIDGE_API_KEY':'test-bridge'})
         p.start();self.addCleanup(p.stop)
         import app
@@ -227,6 +227,71 @@ class WebTest(unittest.TestCase):
             j=finish(); self.assertFalse(j.get('error'),j)
             self.assertEqual(j['value']['applied'],1)
         self.assertEqual(len(second.events),1)
+
+
+class InternalWebTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        cfg=Path(self.tmp.name)/'calendars.json'
+        cfg.write_text(json.dumps({key:dict(kind='google',calendar_id=f'{key}@example.com',
+            client_id='test',secret_env='FAKE',refresh_token_env='FAKE') for key in ('first','second')}))
+        env=patch.dict(os.environ,{'SYNC_DB':self.tmp.name+'/db','SYNC_CALENDARS_FILE':str(cfg),
+            'SYNC_UI_MODE':'internal','SYNC_UI_ALLOWED_CIDRS':'192.168.50.0/24',
+            'SYNC_UI_ALLOWED_HOSTS':'calendar.lan','SYNC_UI_PASSWORD':'','SYNC_SESSION_KEY':'',
+            'SYNC_INSECURE_LOCAL_HTTP':'1','BRIDGE_API_KEY':'test-bridge'})
+        env.start();self.addCleanup(env.stop)
+        import app
+        self.mod=importlib.reload(app)
+        self.client=self.mod.app.test_client()
+        self.source={'REMOTE_ADDR':'192.168.50.28'}
+        self.url='http://calendar.lan'
+
+    def test_allowed_host_and_subnet_open_dashboard_without_password(self):
+        r=self.client.get('/sync/',base_url=self.url,environ_overrides=self.source)
+        self.assertEqual(r.status_code,200)
+        self.assertIn(b'Pair two calendars',r.data)
+        self.assertNotIn(b'Operator sign-in',r.data)
+        self.assertEqual(self.client.get('/sync/login',base_url=self.url,environ_overrides=self.source).status_code,404)
+
+    def test_blocks_unlisted_clients_and_hosts(self):
+        r=self.client.get('/sync/',base_url=self.url,environ_overrides={'REMOTE_ADDR':'192.168.60.28'})
+        self.assertEqual(r.status_code,403)
+        r=self.client.get('/sync/',base_url='http://other.example.com',environ_overrides=self.source)
+        self.assertEqual(r.status_code,403)
+
+    def test_rejects_forwarded_proxy_headers(self):
+        r=self.client.get('/sync/',base_url=self.url,environ_overrides=self.source,
+                          headers={'X-Forwarded-For':'192.168.50.30'})
+        self.assertEqual(r.status_code,403)
+
+    def test_form_write_still_requires_csrf(self):
+        self.client.get('/sync/',base_url=self.url,environ_overrides=self.source)
+        fields={'a':'first','b':'second'}
+        r=self.client.post('/sync/pairs',base_url=self.url,environ_overrides=self.source,data=fields)
+        self.assertEqual(r.status_code,400)
+        with self.client.session_transaction(base_url=self.url,path='/sync') as browser:
+            fields['csrf']=browser['csrf']
+        r=self.client.post('/sync/pairs',base_url=self.url,environ_overrides=self.source,data=fields)
+        self.assertEqual(r.status_code,302)
+        with core.db() as c:
+            self.assertEqual(c.execute('select count(*) from pairs').fetchone()[0],1)
+
+    def test_dashboard_access_does_not_replace_feed_key(self):
+        self.client.get('/sync/',base_url=self.url,environ_overrides=self.source)
+        r=self.client.get('/api/weeks',base_url=self.url,environ_overrides=self.source)
+        self.assertEqual(r.status_code,401)
+        with patch.object(self.mod,'build_payload',return_value={'weeks':[]}):
+            r=self.client.get('/api/weeks',base_url=self.url,environ_overrides=self.source,
+                              headers={'X-Bridge-Key':'test-bridge'})
+        self.assertEqual(r.json,{'weeks':[]})
+
+    def test_an_open_internet_range_fails_closed(self):
+        with patch.dict(os.environ,{'SYNC_UI_ALLOWED_CIDRS':'0.0.0.0/0'}):
+            bad=importlib.reload(self.mod).app
+            self.assertNotIn('calendar_sync',bad.blueprints)
+            self.assertEqual(bad.test_client().get('/sync/',base_url=self.url,
+                environ_overrides=self.source).status_code,401)
 
 if __name__=='__main__':
     unittest.main()
