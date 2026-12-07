@@ -417,6 +417,29 @@ class TestBCI(unittest.TestCase):
             db.execute('update pairs set b_identity=? where id=?',(core.identity(self.config['second']),self.p))
         core.configure_pair(self.p,{'bci_all_sources':'1','b_title_prefix':'[GCC] '})
 
+    def test_bci_group_and_outlook_pair_share_syncro_without_fanning_out_copies(self):
+        self.enable_outlook_second()
+        self.config['other']={**self.config['second'],'calendar_id':'other'}
+        sibling=core.create_pair('second','other',self.config)
+        from test_sync import Fake
+        other=Fake()
+        other.set('original',appointment('Only in sibling',3))
+        with patch.object(core,'clients',return_value={'a':self.busy,'b':other}):
+            plan=core.run(sibling)
+            core.run(sibling,apply=True,expected=plan['fingerprint'])
+        self.bci.seed('native',appointment('Only in BCI'))
+        self.busy.set('local',appointment('Created on Syncro',5))
+        plan=core.run(self.p)
+        self.assertFalse(plan['bci_adoptions'])
+        self.assertEqual((plan['held_count'],plan['excluded']),(0,1))
+        self.sync(); self.sync(); self.sync()
+        self.assertEqual({e.value['title'] for e in self.bci.events.values()},{'Only in BCI','Created on Syncro'})
+        with patch.object(core,'clients',return_value={'a':self.busy,'b':other}):
+            plan=core.run(sibling)
+            self.assertEqual((plan['writes'],plan['held_count'],plan['excluded']),(1,0,1))
+            core.run(sibling,apply=True,expected=plan['fingerprint'])
+        self.assertEqual({e.value['title'] for e in other.events.values()},{'Only in sibling','Created on Syncro'})
+
     def test_marked_syncro_source_requires_selection_and_two_reviewed_syncs(self):
         self.enable_outlook_second()
         self.busy.set('source',appointment('Service visit'),marker='old-copy')

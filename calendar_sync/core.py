@@ -279,11 +279,52 @@ def exclusive():
     finally:
         os.close(fd)
 
-def assert_free(c,names,ids):
-    for row in c.execute('select * from pairs'):
-        for side in 'abc':
-            if row[side] and (row[side] in names or row[side+'_identity'] in ids):
-                raise SyncError('A calendar may belong to only one pair or group to prevent sync loops.')
+def assert_distinct_routes(db, ids, *, excluding=None):
+    """Allow a common calendar, not two jobs syncing the same endpoints."""
+    for row in db.execute('select * from pairs'):
+        if row['id']==excluding:
+            continue
+        members={row[s+'_identity'] for s in 'abc' if row[s]}
+        if len(members.intersection(ids))>1:
+            raise SyncError('Two of these calendars already sync together. Reuse one calendar with a different destination.')
+
+
+def foreign_copy_ids(db,row,snapshots):
+    """Known copies from sibling jobs are never originals in this job."""
+    by_identity={row[s+'_identity']:s for s in snapshots}
+    seen={s:set() for s in snapshots}
+    marks={s:set() for s in snapshots}
+    if not by_identity:
+        return seen
+    identities=tuple(by_identity)
+    placeholders=','.join('?' for _ in identities)
+    terms=' or '.join(f'{s}_identity in ({placeholders})' for s in 'abc')
+    for job in db.execute(f'select * from pairs where id!=? and ({terms})',
+                          (row['id'],*(identities*3))).fetchall():
+        for slot in 'abc':
+            if not job[slot] or job[slot+'_identity'] not in by_identity:
+                continue
+            side=by_identity[job[slot+'_identity']]
+            p=job['id']
+            if slot in 'ab':
+                for link in db.execute('select * from links where pair=?',(p,)):
+                    owner=link['copy_side'] or link['decorated_side']
+                    if not owner or owner==slot:
+                        seen[side].add(link[slot])
+                marks[side].update(r['marker'] for r in db.execute(
+                    'select marker from pending where pair=? and side=?',(p,other(slot))))
+            seen[side].update(r['event_id'] for r in db.execute(
+                'select event_id from group_members where pair=? and side=? and origin_side!=side '
+                'union select event_id from group_parked where pair=? and side=?',(p,slot,p,slot)))
+            marks[side].update(r['marker'] for r in db.execute(
+                'select marker from group_pending where pair=? and side=? '
+                'union select marker from bci_pending where pair=? and dest=?',(p,slot,p,slot)))
+            seen[side].update(r[0] for r in db.execute(
+                f'select {slot}_id from bci_links where pair=? and origin!=? and {slot}_id is not null',(p,slot)))
+    for s,events in snapshots.items():
+        seen[s].update(e.id for e in events.values() if e.marker and e.marker in marks[s])
+    return seen
+
 
 def create_pair(a,b,config,form=None,*,third=''):
     form=form or {}
@@ -304,7 +345,7 @@ def create_pair(a,b,config,form=None,*,third=''):
     from . import groups
     policy=groups.validate_rules(rule,form) if third else 'details'
     with exclusive(),db() as c:
-        assert_free(c,names,ids)
+        assert_distinct_routes(c,ids)
         return c.execute('insert into pairs(a,b,a_identity,b_identity,sync_mode,title_prefix,title_suffix,a_copy_policy,b_copy_policy,c,c_identity,c_copy_policy,origin_affixes,bci_all_sources) '
                          'values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(a,b,*ids[:2],*rule,third,ids[2] if third else '',policy,
                            origin_affixes(form,'abc' if third else 'ab'),full)).lastrowid
@@ -382,20 +423,23 @@ def plan(c,p,remote,*,allow_new_links=True):
     busy_sources={k for k,v in zip('ab',(privacy_a,privacy_b)) if v=='busy'}&enabled
     start,end=range_now()
     snapshots={side:api.snapshot(start,end) for side,api in remote.items()}
+    foreign=foreign_copy_ids(c,row,snapshots)
     links=list(c.execute('select * from links where pair=? order by a',(p,)))
     pend={(i['side'],i['source']):i for i in c.execute('select * from pending where pair=?',(p,))}
     markers={side:{} for side in 'ab'}
     for side,events in snapshots.items():
         for e in events.values():
-            if e.marker:
+            if e.marker and e.id not in foreign[side]:
                 if e.marker in markers[side]:
                     raise SyncError('A provider returned duplicate sync identifiers. No changes applied.')
                 markers[side][e.marker]=e
-    known={s:{item[s] for item in links} for s in 'ab'}
+    known={s:{item[s] for item in links}|foreign[s] for s in 'ab'}
     recovered={'a':set(),'b':set()}
     ops=[]; held=[]; skipped=Counter(); skipped_examples=[]
     exclusions=Counter(e.skip_reason or 'Unsupported event or missing information'
-                       for events in snapshots.values() for e in events.values() if not valid(e))
+                       for s,events in snapshots.items() for e in events.values() if not valid(e) and e.id not in foreign[s])
+    exclusions.update('Copy managed by another sync' for s,events in snapshots.items()
+                      for e in events.values() if e.id in foreign[s])
 
     def history_title(event,mask=False,origin=None):
         stamps={affixes[key] for key in (busy_sources or enabled)}

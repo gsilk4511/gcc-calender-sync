@@ -140,11 +140,32 @@ class GroupTest(unittest.TestCase):
         self.remote['c'].set('c1',appointment('New in C',4))
         with self.assertRaisesRegex(SyncError,'plan changed'):
             core.run(self.p,apply=True,expected=old['fingerprint'])
-        with self.assertRaisesRegex(SyncError,'only one pair or group'):
-            core.create_pair('c','d',self.config)
+        core.create_pair('c','d',self.config)
+        with self.assertRaisesRegex(SyncError,'already sync together'):
+            core.create_pair('a','c',self.config)
         with core.db() as db:
             self.assertTrue(core.in_pair(db,'c'))
         self.assertEqual(self.sync()['writes'],4)
+
+    def test_expansion_can_use_a_shared_calendar_but_not_repeat_a_route(self):
+        pair=core.create_pair('a','b',self.config)
+        core.create_pair('c','d',self.config)
+        groups.expand(pair,'c',{})
+        with self.assertRaisesRegex(SyncError,'already sync together'):
+            core.create_pair('a','c',self.config)
+
+    def test_group_skips_copy_created_by_sibling_pair(self):
+        self.make()
+        sibling=core.create_pair('a','d',self.config)
+        with core.db() as db:
+            db.execute("insert into links(pair,a,b,a_sig,b_sig,copy_side) values(?,'copied','from-d','','','a')",(sibling,))
+        self.remote['a'].set('copied',appointment('Foreign copy without marker'))
+        self.remote['a'].set('local',appointment('Local appointment',2))
+        plan=core.run(self.p)
+        self.assertEqual((plan['writes'],plan['held_count'],plan['excluded']),(2,0,1))
+        self.sync()
+        self.assertEqual({e.value['title'] for e in self.remote['b'].events.values()},{'Local appointment'})
+        self.assertEqual({e.value['title'] for e in self.remote['c'].events.values()},{'Local appointment'})
 
     def test_expanding_pair_keeps_known_copy_and_does_not_export_ambiguous_links(self):
         self.p=core.create_pair('a','b',self.config)

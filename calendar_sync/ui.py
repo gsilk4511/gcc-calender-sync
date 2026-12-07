@@ -180,8 +180,6 @@ def home():
         config={}; flash(str(e))
     with core.db() as c:
         pairs=[dict(row) for row in c.execute('select * from pairs order by id')]
-    used={p[side] for p in pairs for side in 'abc' if p[side]}
-    free={k:v for k,v in config.items() if k not in used}
     for p in pairs:
         p['names']={side:config.get(p[side],{}).get('label',p[side]) for side in 'abc' if p[side]}
         p['affixes']=core.source_affixes(p)
@@ -190,7 +188,7 @@ def home():
         job=p['job']
         p['fresh']=(job.get('mode')=='preview' and job.get('value')
                     and time.monotonic()-job.get('finished',0)<LAST_PREVIEW)
-    return render_template('sync.html',pairs=pairs,calendars=free,modes=core.MODES,copy_modes=core.COPY_MODES,group_mode=groups.MODE_LABEL,bci_mode=bci_group.MODE,
+    return render_template('sync.html',pairs=pairs,calendars=config,modes=core.MODES,copy_modes=core.COPY_MODES,group_mode=groups.MODE_LABEL,bci_mode=bci_group.MODE,
                            internal=current_app.config['SYNC_UI_ACCESS']=='internal')
 
 def permit_credentials():

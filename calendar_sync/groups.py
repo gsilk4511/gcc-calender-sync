@@ -66,7 +66,7 @@ def expand(pair_id, third, form):
         if any(row[s] not in cfg or c.identity(cfg[row[s]]) != row[s+'_identity'] for s in 'ab'):
             raise SyncError('A connection now points to a different calendar. No changes made.')
         identity = c.identity(cfg[third])
-        c.assert_free(db, [third], [identity])
+        c.assert_distinct_routes(db,[row['a_identity'],row['b_identity'],identity],excluding=pair_id)
         policy = validate_rules(c.pair_rules(row), form)
         if db.execute('select 1 from pending where pair=? limit 1', (pair_id,)).fetchone():
             raise SyncError('This pair has unconfirmed copies. Reconcile them in the pair before expanding.')
@@ -126,12 +126,13 @@ def plan(db, row, remote):
     policies = {s: row[s+'_copy_policy'] == 'busy' for s in SIDES}
     start, end = c.range_now()
     snapshots = {s: remote[s].snapshot(start, end) for s in SIDES}
+    foreign = c.foreign_copy_ids(db,row,snapshots)
     markers = {s: {} for s in SIDES}
     nearby = {s: defaultdict(set) for s in SIDES}
     exclusions = Counter()
     for s, events in snapshots.items():
         for e in events.values():
-            if e.marker:
+            if e.marker and e.id not in foreign[s]:
                 if e.marker in markers[s]:
                     raise SyncError('A provider returned duplicate sync identifiers. No changes applied.')
                 markers[s][e.marker] = e
@@ -141,11 +142,13 @@ def plan(db, row, remote):
                     bare = c.undecorate(e.value, *stamp)
                     if bare is not None:
                         nearby[s][c.coarse_value(bare)].add(e.id)
-            else:
+            if e.id in foreign[s]:
+                exclusions['Copy managed by another sync'] += 1
+            elif not c.valid(e):
                 exclusions[e.skip_reason or 'Unsupported event or missing information'] += 1
     members, pending = defaultdict(dict), defaultdict(dict)
     parked = {(r['side'], r['event_id']) for r in db.execute('select * from group_parked where pair=?', (p,))}
-    known = set(parked)
+    known = set(parked)|{(s,k) for s,keys in foreign.items() for k in keys}
     for m in db.execute('select * from group_members where pair=?', (p,)):
         members[m['origin_side'], m['origin_id']][m['side']] = m
         known.add((m['side'], m['event_id']))

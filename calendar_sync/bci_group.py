@@ -159,7 +159,7 @@ def adopt_originals(db,row,remote,keys):
     scans={s:remote[s].snapshot(start,end) for s in SIDES}
     links={(e['origin'],e['original']):e for e in db.execute('select * from bci_links where pair=?',(p,))}
     pending={(r['origin'],r['original'],r['dest']):r for r in db.execute('select * from bci_pending where pair=?',(p,))}
-    _,_,unmatched=relink_candidates(row,scans,links,pending)
+    _,_,unmatched=relink_candidates(row,scans,links,pending,c.foreign_copy_ids(db,row,scans))
     allowed=adoption_candidates(row,scans,links,pending,unmatched)
     if any(key not in allowed for key in keys):
         raise SyncError('An original changed or a similar appointment was found. Review a fresh preview.')
@@ -188,7 +188,7 @@ def adopt_originals(db,row,remote,keys):
     return len(originals)
 
 
-def relink_candidates(row,scans,links,pending):
+def relink_candidates(row,scans,links,pending,foreign):
     # Only offer eligible, unmarked originals not reserved by pending writes.
     full=bool(row['bci_all_sources'])
     sides=SIDES if full else 'ac'
@@ -209,7 +209,8 @@ def relink_candidates(row,scans,links,pending):
         for e in scans[side].values():
             link=links.get((side,e.id))
             reviewed_original=(side=='b' and link and not link['closed'] and link['b_id']==e.id)
-            if not eligible(e) or (e.marker and not reviewed_original) or (side,e.id) in awaiting_families:
+            if (not eligible(e) or e.id in foreign[side] or (e.marker and not reviewed_original)
+                    or (side,e.id) in awaiting_families):
                 continue
             if e.id in known[side] and (not link or link['closed'] or link[side+'_id']!=e.id):
                 continue
@@ -219,7 +220,7 @@ def relink_candidates(row,scans,links,pending):
     copies=[]
     for dest in sides:
         for copy in scans[dest].values():
-            if (not eligible(copy) or not copy.marker or copy.id in known[dest] or
+            if (not eligible(copy) or not copy.marker or copy.id in known[dest] or copy.id in foreign[dest] or
                     (dest,copy.marker) in awaiting or marked_counts[dest,copy.marker]!=1):
                 continue
             copies.append((dest,copy))
@@ -271,7 +272,7 @@ def relink(db,row,remote,key):
     scans={s:remote[s].snapshot(start,end) for s in SIDES}
     links={(e['origin'],e['original']):e for e in db.execute('select * from bci_links where pair=?',(p,))}
     pending={(r['origin'],r['original'],r['dest']):r for r in db.execute('select * from bci_pending where pair=?',(p,))}
-    exact,manual,_=relink_candidates(row,scans,links,pending)
+    exact,manual,_=relink_candidates(row,scans,links,pending,c.foreign_copy_ids(db,row,scans))
     candidate=next((r for r in exact+manual if r[0]==key),None)
     if not candidate:
         raise SyncError('That match is no longer unique or current. Review a fresh preview.')
@@ -317,13 +318,14 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
     if observe_auto and row['bci_outlook_deletes']:
         previous={(r['origin'],r['original']):r for r in
                   db.execute('select * from bci_missing_originals where pair=?',(p,))}
-    recognized={s:{x[s+'_id'] for x in dbrows.values() if x[s+'_id']} for s in SIDES}
+    foreign=c.foreign_copy_ids(db,row,scans)
+    recognized={s:{x[s+'_id'] for x in dbrows.values() if x[s+'_id']}|foreign[s] for s in SIDES}
     markers={s:{} for s in SIDES}
     awaiting={(r['dest'],r['marker']) for r in pending.values()}
     for s,events in scans.items():
         by_marker=defaultdict(list)
         for e in events.values():
-            if e.marker:
+            if e.marker and e.id not in foreign[s]:
                 by_marker[e.marker].append(e)
         for marker, marked in by_marker.items():
             # Outlook can return a series' marker on multiple occurrences.
@@ -342,7 +344,8 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
             recognized[k[2]].add(e.id)
     options,reviewables,held,ops=[],[],[],[]
     exclusions=Counter(e.skip_reason or 'Unsupported or non-BCI booking type' for s in sources for e in scans[s].values()
-                       if not eligible(e))
+                       if not eligible(e) and e.id not in foreign[s])
+    exclusions.update('Copy managed by another sync' for s in sources for e in scans[s].values() if e.id in foreign[s])
     skipped=Counter()
     approved={o['id']:o['title'] for o in remote['c'].workorders() if o.get('scheduledCrew')}
     similar={s:defaultdict(set) for s in SIDES}
@@ -625,7 +628,7 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False,observ
         ops=[op for op in ops if op.family not in conflicts]
     repairs,manual_repairs,unmatched_repairs,adoptions=[],[],[],[]
     if show_relinks:
-        exact,manual,unmatched=relink_candidates(row,scans,dbrows,pending)
+        exact,manual,unmatched=relink_candidates(row,scans,dbrows,pending,foreign)
         def review_row(key,origin,dest,source,copy,_):
             return dict(key=key,origin=origin,dest=dest,title=source.value['title'],
                         copy_title=copy.value['title'],start=source.value['start'],

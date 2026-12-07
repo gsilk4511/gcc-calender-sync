@@ -121,9 +121,41 @@ class EngineTest(unittest.TestCase):
         self.assertEqual(self.run_sync()['applied'],1)
         self.assertEqual(self.b.events['B'].value,self.a.events['A'].value)
 
-    def test_no_calendar_can_participate_in_two_pairs(self):
-        with self.assertRaisesRegex(SyncError,'only one pair'):
-            core.create_pair('second','third',self.config)
+    def test_calendar_can_participate_in_two_pairs_but_route_cannot_repeat(self):
+        other=core.create_pair('second','third',self.config)
+        self.assertNotEqual(self.p,other)
+        for a,b in (('first','second'),('second','first')):
+            with self.assertRaisesRegex(SyncError,'already sync together'):
+                core.create_pair(a,b,self.config)
+
+    def test_shared_original_reaches_both_jobs_without_fanning_out_copies(self):
+        other=core.create_pair('first','third',self.config,{'title_prefix':'[Other] '})
+        third=Fake()
+        self.a.set('native',appointment('Shared original'))
+        self.b.set('localB',appointment('Only on second originally',2))
+        third.set('localC',appointment('Only on third originally',4))
+        self.assertEqual(self.run_sync()['writes'],2)
+        # Models a provider that omitted its marker; the durable ID is enough.
+        sibling_copy=next(e for e in self.a.events.values() if e.marker)
+        self.a.set(sibling_copy.id,sibling_copy.value)
+        with patch.object(core,'clients',return_value={'a':self.a,'b':third}):
+            plan=core.run(other)
+            self.assertEqual((plan['writes'],plan['held_count'],plan['excluded']),(2,0,1))
+            self.assertEqual(core.run(other,apply=True,expected=plan['fingerprint'])['writes'],2)
+        self.assertEqual(self.run_sync()['writes'],0)
+        self.assertEqual({e.value['title'] for e in third.events.values()},{'Only on third originally','[Other] Shared original'})
+        self.assertEqual({e.value['title'] for e in self.b.events.values()},{'Only on second originally','Shared original'})
+
+    def test_pending_foreign_copy_does_not_become_an_original(self):
+        other=core.create_pair('first','third',self.config)
+        self.b.set('source',appointment('Pending from second'))
+        self.a.fail_once=True
+        with self.assertRaisesRegex(SyncError,'Simulated timeout'):
+            self.run_sync()
+        with patch.object(core,'clients',return_value={'a':self.a,'b':Fake()}):
+            preview=core.run(other)
+            self.assertEqual((preview['writes'],preview['held_count'],preview['excluded']),(0,0,1))
+        self.assertEqual(self.run_sync()['writes'],0)
 
     def test_unattended_runs_require_pair_to_be_enabled(self):
         self.a.set('A',appointment())
@@ -203,6 +235,18 @@ class WebTest(unittest.TestCase):
         with patch.object(self.mod,'build_payload',return_value=baseline):
             r=self.client.get('/api/weeks',headers={'X-Bridge-Key':'test-bridge'})
         self.assertEqual(r.json,baseline)
+
+    def test_existing_calendar_remains_available_for_second_sync(self):
+        cfg=Path(os.environ['SYNC_CALENDARS_FILE'])
+        values=json.loads(cfg.read_text())
+        values['third']={**values['second'],'calendar_id':'third@example.com'}
+        cfg.write_text(json.dumps(values))
+        csrf=self.login()
+        self.client.post('/sync/pairs',data={'a':'first','b':'second','csrf':csrf})
+        self.assertIn(b'<option value="first">',self.client.get('/sync/').data)
+        self.client.post('/sync/pairs',data={'a':'first','b':'third','csrf':csrf})
+        with core.db() as db:
+            self.assertEqual(db.execute('select count(*) from pairs').fetchone()[0],2)
 
     def test_dashboard_full_pair_preview_and_apply_path(self):
         token=self.login()

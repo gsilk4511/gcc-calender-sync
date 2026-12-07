@@ -94,11 +94,12 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 {% for notice in get_flashed_messages() %}<p role="status" class="notice">{{ notice }}</p>{% endfor %}
 <article>
 <h2>Pair two calendars</h2>
+<p class="muted dim">A calendar can be in more than one sync with different destinations. Copies created by another sync do not become new originals here.</p>
 {% if calendars|length > 1 %}
 <form method="post" action="{{ url_for('calendar_sync.add') }}">{{ token() }}<div class="row">
 {{ picker('a','First calendar') }}{{ picker('b','Second calendar') }}
 </div>{{ pair_fields(modes,copy_modes,{}) }}<button>Create pair</button></form>
-{% else %}<p>At least two unused calendars are needed. Add calendars under <a href="{{ url_for('calendar_sync.list_connections') }}">Connections</a>.</p>{% endif %}
+{% else %}<p>At least two configured calendars are needed. Add calendars under <a href="{{ url_for('calendar_sync.list_connections') }}">Connections</a>.</p>{% endif %}
 {% if calendars|length >= 3 %}
 <details class="pair-settings"><summary>Sync three calendars</summary>
 <p>Appointments from any one calendar can sync to the other two. Each calendar can share details or Busy-only. For a BCI group, select Outlook dispatch first, visibility second, and BCI Ops third. Leave the three origin policies at Title and location. The second calendar starts in Busy-only mode; change how it participates in Group settings.</p>

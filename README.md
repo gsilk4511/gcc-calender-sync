@@ -60,3 +60,8 @@ Do **not** paste secret-bearing terminal output or `.env` into ChatGPT. If you g
 - The built-in Week selector is local to the widget, not a server request.
 - The returned widget source needs an API-key-header credential to work. No Microsoft client secret is included in the JSON.
 - This integration is not yet tested against your tenant or running Homarr instance.
+
+
+## Reuse a calendar
+
+You can configure one calendar in multiple syncs with different destinations, for example Work ↔ Calendar A and Work ↔ Calendar B. Appointments created on Work can sync to both destinations. Appointments copied onto Work by a sync are not sent on to another sync. Use a single three-calendar group if originals from every member should reach both others. Two separate syncs cannot contain the same two calendar endpoints, even if one is a three-calendar group.
