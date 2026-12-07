@@ -1,0 +1,24 @@
+services:
+  gcc-calendar-bridge:
+    build: .
+    image: gcc-calendar-bridge:local
+    container_name: gcc-calendar-bridge
+    restart: unless-stopped
+    environment:
+      TMPDIR: /tmp
+
+    tmpfs:
+      - /tmp:rw,nosuid,size=64m
+    env_file: .env
+    networks:
+      dashboard: {}
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cap_drop:
+      - ALL
+    # No published ports; Homarr connects on the shared Docker network.
+networks:
+  dashboard:
+    external: true
+    name: ${BRIDGE_DOCKER_NETWORK:-proxy}

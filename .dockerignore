@@ -1,0 +1,6 @@
+.env
+.env.*
+sync-config
+.git
+**/__pycache__
+*.sqlite3*

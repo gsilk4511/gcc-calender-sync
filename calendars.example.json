@@ -1,0 +1,29 @@
+{
+  "team_outlook": {
+    "kind": "outlook",
+    "label": "Outlook · team pilot",
+    "tenant_id": "REPLACE_WITH_ENTRA_TENANT_ID",
+    "client_id": "REPLACE_WITH_ENTRA_APP_CLIENT_ID",
+    "secret_env": "SYNC_OUTLOOK_SECRET",
+    "mailbox": "calendar-pilot@example.com",
+    "calendar_id": "REPLACE_WITH_THE_OWNER_CALENDAR_ID",
+    "timezone": "America/New_York",
+    "windows_timezone": "Eastern Standard Time"
+  },
+  "google_pilot": {
+    "kind": "google",
+    "label": "Google · pilot",
+    "client_id": "REPLACE_WITH_GOOGLE_OAUTH_CLIENT_ID",
+    "secret_env": "SYNC_GOOGLE_SECRET",
+    "refresh_token_env": "SYNC_GOOGLE_REFRESH_TOKEN",
+    "calendar_id": "REPLACE_WITH_THE_EXACT_GOOGLE_CALENDAR_ID"
+  },
+  "caldav_pilot": {
+    "kind": "caldav",
+    "label": "CalDAV · pilot",
+    "url": "https://calendar.example.com/dav/calendars/calendar-pilot/team/",
+    "username": "calendar-pilot",
+    "password_env": "SYNC_CALDAV_PASSWORD",
+    "timezone": "America/New_York"
+  }
+}

@@ -1,0 +1,26 @@
+# Optional override; combine with compose.yaml OR compose.yaml.unraid.
+services:
+  gcc-calendar-bridge:
+    volumes:
+      - calendar_sync_state:/data
+      - ./sync-config:/config:ro
+
+  calendar-sync-worker:
+    image: gcc-calendar-bridge:local
+    profiles: ["sync-worker"]
+    command: ["python", "-m", "calendar_sync.worker"]
+    env_file: .env
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - calendar_sync_state:/data
+      - ./sync-config:/config:ro
+
+volumes:
+  calendar_sync_state:

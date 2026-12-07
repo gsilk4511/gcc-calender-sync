@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+sync-config/
+__pycache__/
+*.py[cod]
+*.sqlite*
+*.db*
+*.pem
+*.key
+*.pfx
+*.p12
+.venv/
+venv/

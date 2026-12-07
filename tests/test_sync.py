@@ -1,0 +1,232 @@
+import importlib
+import json
+import os
+import tempfile
+import time
+import unittest
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import patch
+
+from calendar_sync import core
+from calendar_sync.providers import CalDAV, Event, Google, Graph, SyncError, normalized, safe_url
+
+UTC=timezone.utc
+
+def appointment(title='Office visit',shift=0):
+    s=datetime(2026,12,8,14,tzinfo=UTC)+timedelta(hours=shift)
+    return normalized(title,s,s+timedelta(hours=1),location='Main office')
+
+class Fake:
+    def __init__(self):
+        self.events={}
+        self.writes=[]
+        self.fail_once=False
+        self.ambiguous_create_hold=False
+
+    def set(self,key,value,marker=''):
+        old=self.events.get(key)
+        self.events[key]=Event(key,value,str(int(old.version)+1 if old else 1),marker)
+        return self.events[key]
+
+    def snapshot(self,start,end):return dict(self.events)
+    def get(self,key):return self.events.get(key)
+    def create(self,value,marker):
+        key='copy-'+marker
+        self.writes.append(('create',key))
+        self.set(key,value,marker)
+        if self.fail_once:
+            self.fail_once=False
+            raise SyncError('Simulated timeout after accepting write.')
+        return key
+    def update(self,expected,value):
+        assert self.get(expected.id)==expected
+        self.writes.append(('update',expected.id))
+        self.set(expected.id,value,expected.marker)
+
+class EngineTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env=patch.dict(os.environ,{'SYNC_DB':self.tmp.name+'/db'})
+        self.env.start();self.addCleanup(self.env.stop)
+        self.a,self.b=Fake(),Fake()
+        def conn(id):
+            return {'kind':'google','calendar_id':id,'client_id':'abc','secret_env':'TEST_SECRET','refresh_token_env':'TEST_REFRESH'}
+        self.config={'first':conn('first@example.com'),'second':conn('second@example.com'),'third':conn('third@example.com')}
+        self.p=core.create_pair('first','second',self.config)
+        for name,value in [('configuration',self.config),('clients',{'a':self.a,'b':self.b})]:
+            p=patch.object(core,name,return_value=value);p.start();self.addCleanup(p.stop)
+
+    def run_sync(self):
+        preview=core.run(self.p)
+        return core.run(self.p,apply=True,expected=preview['fingerprint'])
+
+    def test_preview_and_copy_both_directions_then_edits_both_directions(self):
+        self.a.set('A',appointment('A'))
+        self.b.set('B',appointment('B',2))
+        before=core.run(self.p)
+        self.assertEqual(before['writes'],2)
+        self.assertEqual(self.a.writes+self.b.writes,[])
+        self.assertEqual(self.run_sync()['applied'],2)
+        self.assertEqual(core.run(self.p)['writes'],0)
+        key_a=next(k for k in self.a.events if k!='A')
+        key_b=next(k for k in self.b.events if k!='B')
+        self.a.set('A',appointment('A moved',3))
+        self.b.set('B',appointment('B moved',4))
+        self.assertEqual(self.run_sync()['applied'],2)
+        self.assertEqual(self.b.events[key_b].value, self.a.events['A'].value)
+        self.assertEqual(self.a.events[key_a].value, self.b.events['B'].value)
+        self.assertEqual(self.run_sync()['applied'],0)
+
+    def test_conflict_does_not_choose_winner_and_delete_does_not_propagate(self):
+        self.a.set('A',appointment())
+        self.run_sync()
+        key=next(iter(self.b.events))
+        self.a.set('A',appointment('Changed in A',3))
+        self.b.set(key,appointment('Changed in B',5),self.b.events[key].marker)
+        p=self.run_sync()
+        self.assertEqual((p['held_count'],p['applied']),(1,0))
+        del self.a.events['A']
+        self.assertEqual(self.run_sync()['held_count'],1)
+        self.assertIn(key,self.b.events)
+        self.assertNotIn('A',self.a.events)
+
+    def test_timeout_after_remote_insert_is_recovered_without_duplicate(self):
+        self.b.fail_once=True
+        self.a.set('A',appointment())
+        with self.assertRaises(SyncError): self.run_sync()
+        self.assertEqual(self.run_sync()['applied'],1)
+        self.assertEqual(len(self.b.events),1)
+        self.assertEqual(len(self.b.writes),1)
+        self.assertEqual(core.run(self.p)['total'],0)
+
+    def test_stale_preview_rejected_and_existing_twins_left_alone(self):
+        self.a.set('A',appointment())
+        old=core.run(self.p)
+        self.a.set('A',appointment('Changed'))
+        with self.assertRaisesRegex(SyncError,'changed since'):
+            core.run(self.p,apply=True,expected=old['fingerprint'])
+        self.b.set('Already present',{**appointment('Changed'),'location':'Different location'})
+        self.assertEqual(self.run_sync()['held_count'],2)
+        self.assertFalse(self.a.writes+self.b.writes)
+
+    def test_manual_preview_can_link_exact_initial_twins_without_writes(self):
+        self.a.set('A',appointment())
+        self.b.set('B',appointment())
+        p=self.run_sync()
+        self.assertEqual((p['writes'],p['applied']),(0,1))
+        self.assertFalse(self.a.writes+self.b.writes)
+        self.a.set('A',appointment('Changed after linking'))
+        self.assertEqual(self.run_sync()['applied'],1)
+        self.assertEqual(self.b.events['B'].value,self.a.events['A'].value)
+
+    def test_no_calendar_can_participate_in_two_pairs(self):
+        with self.assertRaisesRegex(SyncError,'only one pair'):
+            core.create_pair('second','third',self.config)
+
+    def test_unattended_runs_require_pair_to_be_enabled(self):
+        self.a.set('A',appointment())
+        self.assertIsNone(core.run(self.p,apply=True,auto=True))
+        self.assertFalse(self.b.writes)
+
+    def test_excluded_events_dont_copy(self):
+        self.a.set('Private',None)
+        result=self.run_sync()
+        self.assertEqual(result['excluded'],1)
+        self.assertFalse(self.b.writes)
+
+class ProviderTests(unittest.TestCase):
+    def test_graph_safety_and_all_day(self):
+        g=Graph(dict(mailbox='user@example.com',calendar_id='a/b',tenant_id='tenant',client_id='abc',secret_env='FAKE'))
+        r=dict(id='a',subject='Company closed',start={'dateTime':'2026-12-08T05:00:00.0000000','timeZone':'UTC'},
+           end={'dateTime':'2026-12-09T05:00:00.0000000','timeZone':'UTC'},isAllDay=True,
+           location={'displayName':'Office'},attendees=[],isCancelled=False,isOnlineMeeting=False,isOrganizer=True,sensitivity='normal',
+           type='singleInstance',changeKey='v1')
+        e=g.parse(r)
+        self.assertEqual(e.value['start'],'2026-12-08')
+        self.assertEqual(g.payload(e.value)['start'],{'dateTime':'2026-12-08T00:00:00','timeZone':'Eastern Standard Time'})
+        for k,v in [('sensitivity','private'),('attendees',[{}]),('type','occurrence'),('isOnlineMeeting',True),('isCancelled',True)]:
+            self.assertIsNone(g.parse({**r,k:v}).value)
+        self.assertIn('a%2Fb',g.base)
+
+    def test_google_uses_exclusive_all_day_end_and_ignores_meetings(self):
+        g=Google({'calendar_id':'test+id@example.com'})
+        r=dict(id='id',status='confirmed',summary='Closed',start={'date':'2026-12-08'},end={'date':'2026-12-09'})
+        self.assertEqual(g.payload(g.parse(r).value)['end'],{'date':'2026-12-09'})
+        self.assertIsNone(g.parse({**r,'hangoutLink':'https://example.com'}).value)
+        self.assertIsNone(g.parse({**r,'recurringEventId':'series'}).value)
+        self.assertIsNone(g.parse({**r,'visibility':'private'}).value)
+
+    def test_caldav_calendar_data_and_private_filter(self):
+        with patch.dict(os.environ,{'DAV_TEST':'dummy'}):
+            dav=CalDAV({'url':'https://calendar.example.com/team/','username':'u','password_env':'DAV_TEST'})
+        base='BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//TEST//EN\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Test\r\nDTSTART;VALUE=DATE:20261208\r\nDTEND;VALUE=DATE:20261209\r\n'
+        for privacy,expected in [('',True),('CLASS:PRIVATE\r\n',False),('RRULE:FREQ=WEEKLY\r\n',False)]:
+            blob=(base+privacy+'END:VEVENT\r\nEND:VCALENDAR\r\n').encode()
+            ev,cal,item=dav.decode(dav.base+'a.ics',blob,'"123"')
+            self.assertEqual(bool(ev.value),expected)
+            if expected:self.assertEqual(ev.value['end'],'2026-12-09')
+        for url in ('https://other.example/team/x','https://calendar.example.com/outside/x',
+                    'https://calendar.example.com/team/../outside','http://calendar.example.com/team/x'):
+            with self.assertRaises(SyncError):
+                safe_url(url,dav.base,directory='/team/')
+
+class WebTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
+        cfg=Path(self.tmp.name)/'calendars.json'
+        cfg.write_text(json.dumps({k:dict(kind='google',calendar_id=f'{k}@example.com',
+            client_id='placeholder',secret_env='FAKE',refresh_token_env='FAKE') for k in ('first','second')}))
+        p=patch.dict(os.environ,{'SYNC_DB':self.tmp.name+'/db','SYNC_CALENDARS_FILE':str(cfg),
+            'SYNC_UI_PASSWORD':'private-test-password','SYNC_SESSION_KEY':'s'*48,
+            'SYNC_INSECURE_LOCAL_HTTP':'1','BRIDGE_API_KEY':'test-bridge'})
+        p.start();self.addCleanup(p.stop)
+        import app
+        self.mod=importlib.reload(app)
+        self.client=self.mod.app.test_client()
+        from calendar_sync import ui
+        with ui.LOCK:
+            ui.JOBS.clear();ui.FAILS.clear()
+
+    def login(self):
+        self.assertEqual(self.client.get('/sync/').status_code,302)
+        self.client.get('/sync/login')
+        with self.client.session_transaction(path='/sync') as s: csrf=s['csrf']
+        self.assertEqual(self.client.post('/sync/login',data={'password':'private-test-password','csrf':csrf}).status_code,302)
+        with self.client.session_transaction(path='/sync') as s: return s['csrf']
+
+    def test_legacy_header_not_changed_by_dashboard_login(self):
+        self.login()
+        self.assertEqual(self.client.get('/api/weeks').status_code,401)
+        baseline={'calendar':'Syncro','weeks':[],'timezone':'America/New_York'}
+        with patch.object(self.mod,'build_payload',return_value=baseline):
+            r=self.client.get('/api/weeks',headers={'X-Bridge-Key':'test-bridge'})
+        self.assertEqual(r.json,baseline)
+
+    def test_dashboard_full_pair_preview_and_apply_path(self):
+        token=self.login()
+        self.assertEqual(self.client.post('/sync/pairs',data={'a':'first','b':'second'}).status_code,400)
+        self.assertEqual(self.client.post('/sync/pairs',data={'a':'first','b':'second','csrf':token}).status_code,302)
+        first,second=Fake(),Fake(); first.set('A',appointment('<script>safe</script>'))
+        from calendar_sync import ui
+        def finish():
+            until=time.monotonic()+4
+            while ui.load_job(1).get('running') and time.monotonic()<until:
+                time.sleep(.02)
+            return ui.load_job(1)
+        with patch.object(core,'clients',return_value={'a':first,'b':second}):
+            self.client.post('/sync/pairs/1/preview',data={'csrf':token})
+            j=finish(); self.assertFalse(j.get('error'),j)
+            r=self.client.get('/sync/')
+            self.assertIn(b'Apply reviewed plan',r.data)
+            self.assertIn(b'&lt;script&gt;safe&lt;/script&gt;',r.data)
+            self.assertEqual(r.headers['Cache-Control'],'no-store')
+            self.assertFalse(second.writes)
+            self.client.post('/sync/pairs/1/apply',data={'csrf':token,'plan':j['value']['fingerprint']})
+            j=finish(); self.assertFalse(j.get('error'),j)
+            self.assertEqual(j['value']['applied'],1)
+        self.assertEqual(len(second.events),1)
+
+if __name__=='__main__':
+    unittest.main()

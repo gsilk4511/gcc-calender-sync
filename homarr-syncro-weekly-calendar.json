@@ -1,0 +1,24 @@
+{
+  "$schema": "homarr-custom-widget-v2",
+  "name": "GCC Syncro M365 Weekly Calendar",
+  "description": "Read-only Monday-Friday weekly schedule from the private GCC Microsoft Graph calendar bridge. Five weeks available.",
+  "sources": {
+    "default": {
+      "type": "http",
+      "baseUrl": "http://gcc-calendar-bridge:8765"
+    }
+  },
+  "requests": {
+    "weekly": {
+      "source": "default",
+      "kind": "query",
+      "method": "GET",
+      "path": "/api/weeks",
+      "trigger": "load",
+      "auth": "inherit",
+      "permission": "view"
+    }
+  },
+  "options": {},
+  "template": "<Stack gap=\"sm\" p=\"xs\" h=\"100%\">\n  <Group justify=\"space-between\" align=\"center\">\n    <Group gap=\"xs\">\n      <ThemeIcon color=\"blue\" variant=\"light\" size=\"lg\"><Icon name=\"calendar-week\" size={20} /></ThemeIcon>\n      <Text fw={800} size=\"lg\">Syncro Weekly Schedule</Text>\n    </Group>\n    <Group gap=\"xs\">\n      <Badge color=\"blue\" variant=\"light\">Mon \u2013 Fri</Badge>\n      <RefreshButton />\n    </Group>\n  </Group>\n  <Group align=\"center\" gap=\"md\">\n    <Select\n      bind=\"selectedWeek\"\n      label=\"Week\"\n      defaultValue=\"current\"\n      w={220}\n      data={[\n        { value: \"minus2\", label: \"Two weeks ago\" },\n        { value: \"minus1\", label: \"Last week\" },\n        { value: \"current\", label: \"This week\" },\n        { value: \"plus1\", label: \"Next week\" },\n        { value: \"plus2\", label: \"Two weeks ahead\" }\n      ]}\n    />\n    <Text size=\"xs\" c=\"dimmed\">Eastern Time</Text>\n  </Group>\n  {status.weekly?.ok === false\n    ? <Alert color=\"red\" title=\"Calendar unavailable\">Check the bridge logs and the Homarr source authentication.</Alert>\n    : null}\n  {status.weekly?.loading && !data.weekly\n    ? <Text c=\"dimmed\">Loading calendar\u2026</Text>\n    : null}\n  {data.weekly?.weeks\n    ? data.weekly.weeks\n        .filter(w => w.key === (inputs.selectedWeek ?? \"current\"))\n        .map(w =>\n          <Stack key={w.key} gap=\"sm\" style={{ flex: 1, minHeight: 0 }}>\n            <Group justify=\"space-between\">\n              <Text fw={800} size=\"md\" c=\"#60A5FA\">{w.label}</Text>\n              <Badge color=\"cyan\" variant=\"light\">{w.count} appointments</Badge>\n            </Group>\n            <ScrollArea h=\"100%\" type=\"auto\" offsetScrollbars>\n              <SimpleGrid cols={5} spacing=\"xs\">\n                {w.days.map(day =>\n                  <Stack key={day.date} gap=\"xs\">\n                    <Group justify=\"space-between\" gap=\"xs\" bg=\"#202938\" p=\"xs\" style={{ borderRadius: 6 }}>\n                      <Text fw={800} size=\"sm\" c=\"#34D399\">{day.label}</Text>\n                      <Badge color=\"gray\" variant=\"light\" size=\"xs\">{day.count}</Badge>\n                    </Group>\n                    {day.events.length === 0\n                      ? <Text size=\"xs\" c=\"dimmed\" ta=\"center\">No appointments</Text>\n                      : day.events.map(e =>\n                        <Paper key={e.id + day.date} withBorder p=\"xs\" radius=\"sm\" bg={e.allDay ? \"#293548\" : \"#252b36\"}>\n                          <Stack gap={3}>\n                            <Text fw={700} size=\"xs\" c=\"#60A5FA\">{e.time}</Text>\n                            {e.url\n                              ? <Anchor href={e.url} target=\"_blank\" rel=\"noopener noreferrer\" fw={700} size=\"sm\">{e.title}</Anchor>\n                              : <Text fw={700} size=\"sm\">{e.title}</Text>}\n                            {e.location\n                              ? <Text size=\"xs\" c=\"dimmed\">{e.location}</Text>\n                              : null}\n                          </Stack>\n                        </Paper>\n                      )}\n                  </Stack>\n                )}\n              </SimpleGrid>\n            </ScrollArea>\n          </Stack>\n        )\n    : null}\n</Stack>\n"
+}

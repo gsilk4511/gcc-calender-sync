@@ -1,0 +1,20 @@
+services:
+  gcc-calendar-bridge:
+    build: .
+    image: gcc-calendar-bridge:local
+    container_name: gcc-calendar-bridge
+    restart: unless-stopped
+    environment:
+      TMPDIR: /tmp
+
+    tmpfs:
+      - /tmp:rw,nosuid,size=64m
+    env_file: .env
+    ports:
+      - "${BRIDGE_BIND_IP:-127.0.0.1}:8765:8765"
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    cap_drop:
+      - ALL
+    # Default: publish on loopback only. Use the Unraid variant for a shared Docker network.
