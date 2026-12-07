@@ -623,6 +623,17 @@ def relink_bci_pair(pair_id,key):
         bci_group.relink(c,row,clients(row,config),key)
 
 
+def adopt_bci_originals(pair_id,keys):
+    from . import bci_group
+    with exclusive(),db() as c:
+        row=get_pair(c,pair_id)
+        config=configuration()
+        if (not row['bci_all_sources'] or config.get(row['b'],{}).get('kind')!='outlook'
+                or not bci_group.check_layout({s:config.get(row[s],{}) for s in 'abc'})):
+            raise SyncError('This review requires a three-source BCI group with an Outlook second calendar.')
+        return bci_group.adopt_originals(c,row,clients(row,config),keys)
+
+
 def run(pair_id,*,apply=False,expected=None,auto=False,bci_choices=None,bci_deletes=()):
     with exclusive(),db() as c:
         pair=get_pair(c,pair_id)

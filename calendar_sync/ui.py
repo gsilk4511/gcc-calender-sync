@@ -413,6 +413,29 @@ def relink(p):
     return redirect(url_for('calendar_sync.home'))
 
 
+@bp.post('/pairs/<int:p>/adopt-originals')
+def adopt_originals(p):
+    try:
+        keys=request.form.getlist('original')
+        job=load_job(p)
+        value=job.get('value') or {}
+        offered={x['key'] for x in value.get('bci_adoptions',())}
+        if (request.form.get('confirm')!='yes' or not 1<=len(keys)<=35
+                or len(set(keys))!=len(keys) or not set(keys)<=offered
+                or job.get('mode')!='preview' or job.get('running')
+                or time.monotonic()-job.get('finished',0)>LAST_PREVIEW
+                or not eq(request.form.get('review',''),value.get('fingerprint','-'))):
+            raise SyncError('Open a fresh preview and confirm the selected originals.')
+        count=core.adopt_bci_originals(p,keys)
+        with LOCK:
+            if not JOBS.get(p,{}).get('running'):
+                JOBS.pop(p,None)
+        flash(f'Recorded {count} as original appointments. No calendars changed. Preview again to review proposed copies.')
+    except SyncError as e:
+        flash(str(e))
+    return redirect(url_for('calendar_sync.home'))
+
+
 @bp.post('/pairs/<int:p>/<any(preview,apply,enable,pause):action>')
 def pair_action(p,action):
     try:

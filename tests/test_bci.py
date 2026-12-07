@@ -341,6 +341,61 @@ class TestBCI(unittest.TestCase):
         self.assertFalse(preview['bci_manual_relinks'])
         self.assertEqual(len(preview['bci_unmatched_relinks']),2)
 
+    def enable_outlook_second(self):
+        self.config['second']={'kind':'outlook','tenant_id':'tenant','mailbox':'person@example.invalid',
+                               'calendar_id':'syncro'}
+        with core.db() as db:
+            db.execute('update pairs set b_identity=? where id=?',(core.identity(self.config['second']),self.p))
+        core.configure_pair(self.p,{'bci_all_sources':'1','b_title_prefix':'[GCC] '})
+
+    def test_marked_syncro_source_requires_selection_and_two_reviewed_syncs(self):
+        self.enable_outlook_second()
+        self.busy.set('source',appointment('Service visit'),marker='old-copy')
+        self.busy.set('not-approved',appointment('Unselected visit',3),marker='another-copy')
+        p=core.run(self.p)
+        self.assertEqual(p['writes'],0)
+        action=next(e['key'] for e in p['bci_adoptions'] if e['title']=='Service visit')
+        self.assertEqual(core.adopt_bci_originals(self.p,[action]),1)
+        self.assertFalse(self.busy.writes)
+        self.assertFalse(self.dispatch.writes)
+        self.assertEqual(self.bci.created,0)
+        with core.db() as db:
+            row=core.get_pair(db,self.p)
+            self.assertEqual((row['auto'],row['armed']),(0,0))
+        self.assertEqual(self.sync()['applied'],1)
+        self.assertEqual(self.sync()['applied'],1)
+        self.assertEqual(self.sync()['writes'],0)
+        self.assertEqual({e.value['title'] for e in self.dispatch.events.values()},{'[GCC] Service visit'})
+        self.assertEqual({e.value['title'] for e in self.bci.events.values()},{'Service visit'})
+        self.assertEqual(self.busy.events['source'].marker,'old-copy')
+        self.assertEqual(len(self.busy.events),2)
+
+    def test_adoption_cannot_approve_private_pending_or_similar_target(self):
+        self.enable_outlook_second()
+        self.busy.events['private']=Event('private',None,'1','private-mark',skip_reason='Private or restricted event')
+        self.busy.set('pending',appointment('Pending'),marker='pending-mark')
+        with core.db() as db:
+            db.execute("insert into bci_pending values(?, 'c', 'origin', 'b', 'pending-mark', 'intent')",(self.p,))
+        self.busy.set('duplicate',appointment('Service visit'),marker='first-copy')
+        self.dispatch.set('different-time',appointment('[GCC] Service visit',2),marker='other-marker')
+        self.assertFalse(core.run(self.p)['bci_adoptions'])
+
+    def test_adoption_batch_revalidates_and_stops_on_late_duplicate(self):
+        self.enable_outlook_second()
+        self.busy.set('one',appointment('First visit'),marker='first-copy')
+        self.busy.set('two',appointment('Second visit'),marker='second-copy')
+        offered={e['title']:e['key'] for e in core.run(self.p)['bci_adoptions']}
+        self.busy.set('two',appointment('Second visit',1),marker='second-copy')
+        with self.assertRaisesRegex(SyncError,'original changed'):
+            core.adopt_bci_originals(self.p,list(offered.values()))
+        with core.db() as db:
+            self.assertEqual(db.execute('select count(*) from bci_links').fetchone()[0],0)
+        core.adopt_bci_originals(self.p,[offered['First visit']])
+        self.bci.seed('counterpart',appointment('First visit',2),kind='appointment',marker='late-copy')
+        p=core.run(self.p)
+        self.assertEqual(p['writes'],0)
+        self.assertTrue(any('possible copy' in h['reason'] for h in p['held']))
+
     def test_dispatch_and_bci_origins_get_different_labels_without_busy_leaks(self):
         core.configure_pair(self.p,{'a_title_prefix':'[Outlook] ','a_title_suffix':' (O)',
                                     'c_title_prefix':'[BCI] ','c_title_suffix':' (C)'})
@@ -536,6 +591,32 @@ class BCIWebTest(test_sync.WebTest):
             result=self.client.post('/sync/pairs/1/relink',data=fields,follow_redirects=True)
             self.assertIn(b'Existing events linked without changing either calendar',result.data)
             self.assertFalse(a.writes)
+
+    def test_dashboard_approves_selected_originals_without_calendar_writes(self):
+        import json
+        path=Path(os.environ['SYNC_CALENDARS_FILE'])
+        config=core.file_configuration()
+        config['second']={**config['first'],'calendar_id':'syncro'}
+        path.write_text(json.dumps(config))
+        csrf=self.login()
+        self.client.post('/sync/pairs',data={'a':'first','b':'second','c':'third','csrf':csrf,
+                                            'bci_all_sources':'1'})
+        a,b,bc=Dispatch(),Busy(),BCIStub()
+        b.set('source',appointment('Original'),marker='old-copy')
+        with patch.object(core,'clients',return_value={'a':a,'b':b,'c':bc}):
+            self.client.post('/sync/pairs/1/preview',data={'csrf':csrf})
+            end=time.monotonic()+4
+            while ui.load_job(1).get('running') and time.monotonic()<end:
+                time.sleep(.01)
+            value=ui.load_job(1)['value']
+            self.assertIn(b'Approve selected originals',self.client.get('/sync/').data)
+            fields={'csrf':csrf,'original':value['bci_adoptions'][0]['key'],'review':value['fingerprint']}
+            denied=self.client.post('/sync/pairs/1/adopt-originals',data=fields,follow_redirects=True)
+            self.assertIn(b'confirm the selected originals',denied.data)
+            ok=self.client.post('/sync/pairs/1/adopt-originals',data={**fields,'confirm':'yes'},follow_redirects=True)
+            self.assertIn(b'Recorded 1 as original appointments',ok.data)
+            self.assertFalse(b.writes)
+            self.assertEqual(bc.created,0)
 
     def test_form_preview_rebuilds_plan_for_explicit_work_order_selection(self):
         csrf=self.login()

@@ -90,6 +90,97 @@ class Op:
                 self.prefix,self.suffix,self.busy_only)
 
 
+def calendar_day(e):
+    return dt(e.value['start']).astimezone(ZONE).date()
+
+
+def comparable_titles(e,affixes):
+    value=e.value
+    if e.bci_kind=='visit':
+        value=without_job_number(value)
+    titles=[value['title']]
+    for pre,suf in affixes:
+        plain=c.undecorate(value,pre,suf)
+        if plain:
+            titles.append(plain['title'])
+    return {t for name in titles if (t:=' '.join(name.split()).casefold()) and t!='busy'}
+
+
+def title_day_index(events,affixes):
+    index=defaultdict(set)
+    for e in events:
+        if c.valid(e):
+            for t in comparable_titles(e,affixes):
+                index[calendar_day(e),t].add(e.id)
+    return index
+
+
+def similar_day(e,index,affixes,except_ids=()):
+    return any(index.get((calendar_day(e),t),set()).difference(except_ids)
+               for t in comparable_titles(e,affixes))
+
+
+def adoption_candidates(row,scans,links,pending,unmatched):
+    if not row['bci_all_sources']:
+        return {}
+    affixes=c.source_affixes(row)
+    guesses=set(affixes.values())|{(r['title_prefix'],r['title_suffix']) for r in links.values()}
+    indices={s:title_day_index(scans[s].values(),guesses) for s in SIDES}
+    marker_count=Counter(e.marker for events in scans.values() for e in events.values() if e.marker)
+    pending_markers={r['marker'] for r in pending.values()}
+    pre,suf=affixes['b']
+    result={}
+    for side,e in unmatched:
+        if (side!='b' or not eligible(e) or not e.marker or marker_count[e.marker]!=1
+                or e.marker in pending_markers or ('b',e.id) in links
+                or any(r['origin']=='b' and r['original']==e.id for r in pending.values())
+                or any(r['b_id']==e.id for r in links.values())
+                or not comparable_titles(e,guesses)
+                or any(similar_day(e,indices[s],guesses,(e.id,) if s=='b' else ()) for s in SIDES)):
+            continue
+        key=c.digest(['use-original',row['id'],*[row[s+'_identity'] for s in SIDES],etag(e),pre,suf])
+        result[key]=e
+    return result
+
+
+def adopt_originals(db,row,remote,keys):
+    keys=tuple(keys)
+    if not 1<=len(keys)<=35 or len(set(keys))!=len(keys):
+        raise SyncError('Choose one or more distinct appointments from a fresh preview.')
+    p=row['id']
+    start,end=c.range_now()
+    scans={s:remote[s].snapshot(start,end) for s in SIDES}
+    links={(e['origin'],e['original']):e for e in db.execute('select * from bci_links where pair=?',(p,))}
+    pending={(r['origin'],r['original'],r['dest']):r for r in db.execute('select * from bci_pending where pair=?',(p,))}
+    _,_,unmatched=relink_candidates(row,scans,links,pending)
+    allowed=adoption_candidates(row,scans,links,pending,unmatched)
+    if any(key not in allowed for key in keys):
+        raise SyncError('An original changed or a similar appointment was found. Review a fresh preview.')
+    originals=[allowed[key] for key in keys]
+    for e in originals:
+        current=remote['b'].get(e.id)
+        require_same(e,current)
+        if e.marker!=current.marker:
+            raise SyncError('An appointment marker changed since the scan. Run Preview again.')
+    pre,suf=c.source_affixes(row)['b']
+    run_id=history.begin(db,p,'bci',False)
+    ops=[Op('record','b','b',('b',e.id),e.value,e,e) for e in originals]
+    history.planned(db,run_id,ops,[],Counter(),Counter(),[])
+    try:
+        db.executemany('insert into bci_links(pair,origin,original,b_id,b_sig,b_time,b_detailed,title_prefix,title_suffix) '
+                       "values(?,'b',?,?,?,?,1,?,?)",
+                       [(p,e.id,e.id,c.sig(e),c.digest(clock_values(e.value)),pre,suf) for e in originals])
+        db.execute('update pairs set auto=0,armed=0,status=? where id=?',
+                   ('Originals recorded. No calendars changed. Preview to review proposed copies.',p))
+        db.execute('update sync_run_history set applied=? where id=?',(len(originals),run_id))
+        history.finish(db,run_id)
+    except Exception as error:
+        db.rollback()
+        history.finish(db,run_id,error)
+        raise
+    return len(originals)
+
+
 def relink_candidates(row,scans,links,pending):
     # Only offer eligible, unmarked originals not reserved by pending writes.
     full=bool(row['bci_all_sources'])
@@ -109,14 +200,15 @@ def relink_candidates(row,scans,links,pending):
     originals=defaultdict(list)
     for side in sides:
         for e in scans[side].values():
-            if not eligible(e) or e.marker or (side,e.id) in awaiting_families:
-                continue
             link=links.get((side,e.id))
+            reviewed_original=(side=='b' and link and not link['closed'] and link['b_id']==e.id)
+            if not eligible(e) or (e.marker and not reviewed_original) or (side,e.id) in awaiting_families:
+                continue
             if e.id in known[side] and (not link or link['closed'] or link[side+'_id']!=e.id):
                 continue
             originals[day(e)].append((side,e,link))
 
-    exact,manual,unmatched=[],[],[]
+    exact,manual=[],[]
     copies=[]
     for dest in sides:
         for copy in scans[dest].values():
@@ -265,6 +357,8 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
                 candidates[s,e.id]=None
 
     affixes=c.source_affixes(row)
+    guesses=set(affixes.values())|{(r['title_prefix'],r['title_suffix']) for r in dbrows.values()}
+    adopted_indices={}
     lookups=0
     for family,stored in sorted(candidates.items()):
         origin,key=family
@@ -383,6 +477,12 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
             desired=bc.value if bc and dest=='a' else source.value
             rendering=detail(desired,dest)
             journal=pending.get((*family,dest))
+            if dest not in recovered and stored and origin=='b' and source.marker:
+                if dest not in adopted_indices:
+                    adopted_indices[dest]=title_day_index(scans[dest].values(),guesses)
+                if similar_day(source,adopted_indices[dest],guesses):
+                    hold('A possible copy of an approved original exists. Review it before copying.',source)
+                    continue
             if dest not in recovered and c.coarse_value(rendering) in similar[dest]:
                 hold('A similar booking already exists. No duplicate was created.',source)
                 continue
@@ -491,7 +591,7 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
     if conflicts:
         hold('More than one booking would create the same destination copy. Those copies were held.')
         ops=[op for op in ops if op.family not in conflicts]
-    repairs,manual_repairs,unmatched_repairs=[],[],[]
+    repairs,manual_repairs,unmatched_repairs,adoptions=[],[],[],[]
     if show_relinks:
         exact,manual,unmatched=relink_candidates(row,scans,dbrows,pending)
         def review_row(key,origin,dest,source,copy,_):
@@ -505,8 +605,14 @@ def plan(db,row,remote,*,choices=None,delete_review=(),show_relinks=False):
         for r in manual:
             manual_groups[r[2],r[4].id].append(review_row(*r))
         manual_repairs=list(manual_groups.values())[:35]
+        if hasattr(remote['b'],'mailbox_has'):
+            adopters=adoption_candidates(row,scans,dbrows,pending,unmatched)
+            adoptions=[dict(key=key,title=e.value['title'],start=e.value['start'],end=e.value['end'])
+                       for key,e in list(adopters.items())[:35]]
+            offered={e.id for e in list(adopters.values())[:35]}
+            unmatched=[(s,e) for s,e in unmatched if s!='b' or e.id not in offered]
         unmatched_repairs=[dict(dest=s,title=e.value['title'],start=e.value['start']) for s,e in unmatched[:35]]
-    return ops,held,exclusions,skipped,options,reviewables,approved,repairs,manual_repairs,unmatched_repairs
+    return ops,held,exclusions,skipped,options,reviewables,approved,repairs,manual_repairs,unmatched_repairs,adoptions
 
 
 def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
@@ -515,7 +621,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
     p=row['id']
     run_id=history.begin(db,p,'bci',auto) if apply else None
     try:
-        ops,held,exclusions,skipped,options,reviewables,approved,repairs,manual_repairs,unmatched_repairs=plan(db,row,remote,choices=choices,
+        ops,held,exclusions,skipped,options,reviewables,approved,repairs,manual_repairs,unmatched_repairs,adoptions=plan(db,row,remote,choices=choices,
                             delete_review=delete_review,show_relinks=not apply and not auto)
         limit=c.write_limit()
         info={
@@ -530,6 +636,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
             'bci_choices':options[:100],'bci_delete_reviews':reviewables[:100],'bci_orders':approved,
             'bci_approved_deletes':sorted(delete_review),'bci_relinks':repairs,
             'bci_manual_relinks':manual_repairs,'bci_unmatched_relinks':unmatched_repairs,
+            'bci_adoptions':adoptions,
         }
         if not apply:
             return info
