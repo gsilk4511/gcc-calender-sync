@@ -103,6 +103,20 @@ class TestBCI(unittest.TestCase):
         preview=core.run(self.p,**kwargs)
         return core.run(self.p,apply=True,expected=preview['fingerprint'],**kwargs)
 
+    def test_dispatch_and_bci_origins_get_different_labels_without_busy_leaks(self):
+        core.configure_pair(self.p,{'a_title_prefix':'[Outlook] ','a_title_suffix':' (O)',
+                                    'c_title_prefix':'[BCI] ','c_title_suffix':' (C)'})
+        self.dispatch.set('outlook',appointment('Sensitive appointment'),blocks_time=True)
+        self.bci.seed('visit',appointment('Separate work order',3))
+        self.sync()
+        self.sync()
+        self.assertEqual({e.value['title'] for e in self.busy.events.values()},
+                         {'[Outlook] Busy (O)','[BCI] Busy (C)'})
+        self.assertEqual(self.dispatch.events['outlook'].value['title'],'Sensitive appointment')
+        self.assertIn('[BCI] Separate work order (C)',{e.value['title'] for e in self.dispatch.events.values()})
+        self.assertIn('Sensitive appointment',{e.value['title'] for e in self.bci.events.values()})
+        self.assertEqual(self.sync()['total'],0)
+
     def test_creating_in_dispatch_imports_one_appointment_and_projects_only_busy(self):
         self.dispatch.set('origin',appointment('Team planning'))
         self.busy.set('unrelated',appointment('Private visibility note',3))

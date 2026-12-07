@@ -184,6 +184,7 @@ def home():
     free={k:v for k,v in config.items() if k not in used}
     for p in pairs:
         p['names']={side:config.get(p[side],{}).get('label',p[side]) for side in 'abc' if p[side]}
+        p['affixes']=core.source_affixes(p)
         p['is_bci']=config.get(p['c'],{}).get('kind')=='bci'
         p['job']=load_job(p['id'])
         job=p['job']

@@ -34,16 +34,16 @@ def validate_rules(rule, form):
     return policy
 
 
-def configure(db, row, rule, form):
+def configure(db, row, rule, form, affixes):
     from . import bci_group
     if c.configuration(db).get(row['c'],{}).get('kind')=='bci':
         bci_group.validate(rule,form)
     policy = validate_rules(rule, form)
-    if (*c.pair_rules(row), row['c_copy_policy']) == (*rule, policy):
+    if (*c.pair_rules(row), row['c_copy_policy'], row['origin_affixes']) == (*rule, policy, affixes):
         return False
     db.execute('update pairs set sync_mode=?,title_prefix=?,title_suffix=?,a_copy_policy=?,b_copy_policy=?,'
-               'c_copy_policy=?,auto=0,armed=0,status=? where id=?',
-               (*rule, policy, 'Rules changed. Automatic sync is paused; run a fresh preview.', row['id']))
+               'c_copy_policy=?,origin_affixes=?,auto=0,armed=0,status=? where id=?',
+               (*rule, policy, affixes, 'Rules changed. Automatic sync is paused; run a fresh preview.', row['id']))
     return True
 
 
@@ -77,8 +77,8 @@ def expand(pair_id, third, form):
                 # validate availability before accepting any future changes.
                 put(db, pair_id, (origin, link[origin]), k, link[k], link[k+'_sig'],
                     pre if k == side else '', post if k == side else '', bool(link['busy_only'] and k == side))
-        db.execute('update pairs set c=?,c_identity=?,c_copy_policy=?,auto=0,armed=0,status=? where id=?',
-                   (third, identity, policy, 'Third calendar added. Automatic sync is paused; run a fresh preview.', pair_id))
+        db.execute('update pairs set c=?,c_identity=?,c_copy_policy=?,origin_affixes=?,auto=0,armed=0,status=? where id=?',
+                   (third, identity, policy, c.origin_affixes(form,'c',row['origin_affixes']), 'Third calendar added. Automatic sync is paused; run a fresh preview.', pair_id))
 
 
 def put(db, p, family, side, event_id, signature, prefix='', suffix='', busy=False):
@@ -116,7 +116,7 @@ class Op:
 
 def plan(db, row, remote):
     p = row['id']
-    pre, post = row['title_prefix'], row['title_suffix']
+    affixes = c.source_affixes(row)
     policies = {s: row[s+'_copy_policy'] == 'busy' for s in SIDES}
     start, end = c.range_now()
     snapshots = {s: remote[s].snapshot(start, end) for s in SIDES}
@@ -131,9 +131,10 @@ def plan(db, row, remote):
                 markers[s][e.marker] = e
             if c.valid(e):
                 nearby[s][c.coarse(e)].add(e.id)
-                bare = c.undecorate(e.value, pre, post)
-                if bare is not None:
-                    nearby[s][c.coarse_value(bare)].add(e.id)
+                for stamp in set(affixes.values()):
+                    bare = c.undecorate(e.value, *stamp)
+                    if bare is not None:
+                        nearby[s][c.coarse_value(bare)].add(e.id)
             else:
                 exclusions[e.skip_reason or 'Unsupported event or missing information'] += 1
     members, pending = defaultdict(dict), defaultdict(dict)
@@ -152,7 +153,7 @@ def plan(db, row, remote):
     held, skipped, examples = [], Counter(), []
 
     def title(e, mask=False):
-        return (c.busy_value(e.value, pre, post)['title'] if mask or any(policies.values())
+        return ('Busy' if mask or any(policies.values())
                 else e.value['title']) if c.valid(e) else ''
 
     def hold(reason, e=None, mask=False):
@@ -239,8 +240,8 @@ def plan(db, row, remote):
                 else:
                     skip('Free events do not create Busy-only blocks', original, mask=True)
                 continue
-            pp, ss = (('', '') if dest == origin else (pre, post) if masking else
-                      (m['prefix'], m['suffix']) if m else (pre, post))
+            pp, ss = (('', '') if dest == origin else affixes[origin] if masking else
+                      (m['prefix'], m['suffix']) if m else affixes[origin])
             if journal:
                 pp, ss = journal['prefix'], journal['suffix']
             payload = (c.busy_value if busy else c.decorate)(value, pp, ss)
@@ -298,7 +299,7 @@ def run(db, row, *, apply, expected, auto):
         ops, held, exclusions, skipped, examples = plan(db, row, remote)
         info = dict(
             fingerprint=c.digest([[row[k] for k in ('a_identity','b_identity','c_identity','title_prefix',
-                                                      'title_suffix','a_copy_policy','b_copy_policy','c_copy_policy')],
+                                                      'title_suffix','origin_affixes','a_copy_policy','b_copy_policy','c_copy_policy')],
                                   [op.fingerprint() for op in ops]]),
             total=len(ops), writes=sum(op.kind != 'record' for op in ops),
             entries=[dict(op=o.kind, side=o.side, dest_side=o.dest_side, title=o.payload['title'],

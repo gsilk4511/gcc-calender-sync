@@ -29,6 +29,22 @@ class RulesTest(unittest.TestCase):
         preview=core.run(self.id)
         return core.run(self.id,apply=True,expected=preview['fingerprint'])
 
+    def test_each_origin_uses_its_own_labels_and_blank_overrides_legacy(self):
+        self.pair(pre='[Legacy] ')
+        self.assertTrue(core.configure_pair(self.id,{'a_title_prefix':'[Office] ','a_title_suffix':' (O)',
+                                                    'b_title_prefix':'','b_title_suffix':' (Home)'}))
+        self.a.set('one',appointment('Staff meeting'))
+        self.b.set('two',appointment('Personal time',3))
+        self.assertEqual(self.sync()['applied'],2)
+        copied=next(e for e in self.b.events.values() if e.marker)
+        self.assertEqual(copied.value['title'],'[Office] Staff meeting (O)')
+        self.assertIn('Personal time (Home)',{e.value['title'] for e in self.a.events.values()})
+        core.configure_pair(self.id,{'a_title_prefix':'[Changed] '})
+        self.b.set(copied.id,appointment('[Office] Revised (O)',1),copied.marker)
+        self.assertEqual(self.sync()['applied'],1)
+        self.assertEqual(self.a.events['one'].value['title'],'Revised')
+        self.assertEqual(core.run(self.id)['writes'],0)
+
     def test_forward_only_and_prefix_suffix(self):
         self.pair('a_to_b','[Work] ',' (copy)')
         self.a.set('a1',appointment('Meeting'))
@@ -151,3 +167,15 @@ class RulesUITest(unittest.TestCase):
                          'title_prefix':'','title_suffix':'-new'}).status_code,302)
             with core.db() as db:
                 self.assertEqual(core.pair_rules(core.get_pair(db,1)),('b_to_a','','-new','details','details'))
+            html=web.get('/sync/').data
+            self.assertIn(b'Titles copied from first',html)
+            self.assertIn(b'name="b_title_suffix"',html)
+            self.assertEqual(web.post('/sync/pairs/1/settings',data={'csrf':csrf,'sync_mode':'both',
+                         'a_title_prefix':'[First] ','a_title_suffix':'','b_title_prefix':'',
+                         'b_title_suffix':' (Second)'}).status_code,302)
+            html=web.get('/sync/').data
+            self.assertIn(b'[First] Event title',html)
+            self.assertIn(b'Event title (Second)',html)
+            with core.db() as db:
+                saved=core.source_affixes(core.get_pair(db,1))
+                self.assertEqual((saved['a'],saved['b']),(('[First] ',''),('',' (Second)')))

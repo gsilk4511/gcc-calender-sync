@@ -129,13 +129,13 @@ def plan(db,row,remote,*,choices=None,delete_review=()):
             else:
                 candidates[s,e.id]=None
 
+    affixes=c.source_affixes(row)
     lookups=0
     for family,stored in sorted(candidates.items()):
         origin,key=family
         if stored and stored['closed']:
             continue
-        pre=stored['title_prefix'] if stored else row['title_prefix']
-        suf=stored['title_suffix'] if stored else row['title_suffix']
+        pre,suf=(stored['title_prefix'],stored['title_suffix']) if stored else affixes[origin]
         ids={s:(stored[s+'_id'] if stored else key if s==origin else None) for s in SIDES}
         live={s:scans[s].get(ids[s]) for s in SIDES}
         if stored and all(e is None for e in live.values()):
@@ -326,7 +326,7 @@ def run(db,row,remote,*,apply,expected,auto,choices=None,delete_review=()):
         ops,held,exclusions,skipped,options,reviewables,approved=plan(db,row,remote,choices=choices,
                                                                   delete_review=delete_review)
         info={
-            'fingerprint':c.digest([list(c.pair_rules(row)),row['a_identity'],row['b_identity'],row['c_identity'],
+            'fingerprint':c.digest([list(c.pair_rules(row)),row['origin_affixes'],row['a_identity'],row['b_identity'],row['c_identity'],
                 choices or {},sorted(delete_review),[op.signature() for op in ops]]),
             'total':len(ops),'writes':sum(op.kind in ('create','update','delete') for op in ops),
             'held_count':len(held),'excluded':sum(exclusions.values()),

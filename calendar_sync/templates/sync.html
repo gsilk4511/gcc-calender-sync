@@ -39,6 +39,13 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
  {% for key,c in calendars.items() %}<option value="{{ key }}">{{ c.label|default(key) }} · {{ c.kind }}</option>{% endfor %}
 </select></label>
 {% endmacro %}
+{% macro source_title(side, label, affixes) %}
+<fieldset class="pair-settings"><legend>Titles copied from {{ label }}</legend>
+<div class="row">
+<label class="grow">Title prefix (optional)<input name="{{ side }}_title_prefix" maxlength="60" value="{{ affixes[0] }}" placeholder="[Work] "></label>
+<label class="grow">Title suffix (optional)<input name="{{ side }}_title_suffix" maxlength="60" value="{{ affixes[1] }}" placeholder=" (Syncro)"></label>
+</div></fieldset>
+{% endmacro %}
 {% macro pair_fields(options, copy_options, initial, group=false) %}
 <div class="row actions">
 {% if not group %}
@@ -46,9 +53,12 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 {% for k,v in options.items() %}<option value="{{ k }}" {% if k==initial.get('sync_mode','both') %}selected{% endif %}>{{ v }}</option>{% endfor %}
 </select></label>
 {% endif %}
-<label class="grow">Title prefix (optional)<input name="title_prefix" maxlength="60" value="{{ initial.get('title_prefix','') }}" placeholder="[Work] "></label>
-<label class="grow">Title suffix (optional)<input name="title_suffix" maxlength="60" value="{{ initial.get('title_suffix','') }}" placeholder=" (Syncro)"></label>
 </div>
+{% set sides = 'ac' if initial.get('is_bci') else 'abc' if group else 'ab' %}
+{% for side in sides %}
+{{ source_title(side, initial.get('names',{}).get(side, {'a':'first calendar','b':'second calendar','c':'third calendar'}[side]), initial.get('affixes',{}).get(side, ('',''))) }}
+{% endfor %}
+{% if initial.get('is_bci') %}<p class="muted dim">The visibility calendar never sends changes. Its Busy copies use the original calendar’s title settings.</p>{% endif %}
 <div class="row actions">
 {% if group %}
 {{ policy('a_copy_policy','Events from first calendar',copy_options,initial) }}
@@ -59,7 +69,7 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 {{ policy('b_copy_policy','What to copy: second → first',copy_options,initial) }}
 {% endif %}
 </div>
-<p class="muted dim">Type any space you want around your prefix or suffix. Busy-only uses those same additions around “Busy”, without the title or location. Preview shows existing copies eligible for masking before they change.</p>
+<p class="muted dim">These labels follow the calendar where the event was created. They apply to new copies, including Busy-only copies. Existing copies keep their labels. Include any spaces you want around the title.</p>
 {% endmacro %}
 {% if login %}
 <article class="login"><h2>Operator sign-in</h2>{% if notice %}<p role="alert">{{ notice }}</p>{% endif %}
@@ -97,7 +107,10 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 {% if j.mode=='apply' and value %}<p class="notice success">{{ value.applied }} operations applied. {{ value.held_count }} held for review.</p>{% endif %}
 <p class="muted dim">
 {% if p.is_bci %}{{ bci_mode }}{% elif p.c %}{{ group_mode }}{% for s, name in p.names.items() %}{% if p[s ~ '_copy_policy']=='busy' %} · {{ name }}: Busy-only{% endif %}{% endfor %}
-{% else %}{{ modes[p.sync_mode] }}{% if p.a_copy_policy=='busy' and p.sync_mode!='b_to_a' %} · First → second: Busy-only{% endif %}{% if p.b_copy_policy=='busy' and p.sync_mode!='a_to_b' %} · Second → first: Busy-only{% endif %}{% endif %}{% if p.title_prefix or p.title_suffix %} · New copies: {{ p.title_prefix }}Event title{{ p.title_suffix }}{% endif %}</p>
+{% else %}{{ modes[p.sync_mode] }}{% if p.a_copy_policy=='busy' and p.sync_mode!='b_to_a' %} · First → second: Busy-only{% endif %}{% if p.b_copy_policy=='busy' and p.sync_mode!='a_to_b' %} · Second → first: Busy-only{% endif %}{% endif %}</p>
+{% for side, name in p.names.items() if not (p.is_bci and side == 'b') %}
+{% set labels = p.affixes[side] %}{% if labels[0] or labels[1] %}<p class="muted dim">New copies from {{ name }}: {{ labels[0] }}Event title{{ labels[1] }}</p>{% endif %}
+{% endfor %}
 <details class="pair-settings"><summary>{{ 'Group settings' if p.c else 'Pair settings' }}</summary>
 <form method="post" action="{{ url_for('calendar_sync.pair_settings',p=p.id) }}">{{ token() }}
 {{ pair_fields(modes,copy_modes,p,p.c) }}

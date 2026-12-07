@@ -54,6 +54,20 @@ class GroupTest(unittest.TestCase):
         self.assertEqual(self.copies('Edited in B')['c'].value['title'],'[Work] Edited in B (Syncro)')
         self.assertEqual(self.sync()['total'],0)
 
+    def test_per_origin_labels_follow_copies_including_busy_and_third_calendar(self):
+        self.make(a_title_prefix='[A] ',b_title_suffix=' (B)',c_title_prefix='[C] ',c_title_suffix=' (Third)',
+                  c_copy_policy='busy')
+        for n,(side,api) in enumerate(self.remote.items()):
+            api.set('original',appointment('Origin '+side,n*2),blocks_time=True)
+        self.assertEqual(self.sync()['applied'],6)
+        for side,api in self.remote.items():
+            self.assertEqual(api.events['original'].value['title'],'Origin '+side)
+            titles={e.value['title'] for e in api.events.values() if e.marker}
+            self.assertEqual(titles,{'a':{'Origin b (B)','[C] Busy (Third)'},
+                                     'b':{'[A] Origin a','[C] Busy (Third)'},
+                                     'c':{'[A] Origin a','Origin b (B)'}}[side])
+        self.assertEqual(self.sync()['total'],0)
+
     def test_busy_only_outbound_with_affixes_no_backflow_and_safe_history(self):
         self.make(c_copy_policy='busy',title_prefix='[Work] ',title_suffix=' (Syncro)')
         self.remote['c'].set('secret',appointment('Internal subject'),blocks_time=True)

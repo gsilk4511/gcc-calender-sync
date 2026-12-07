@@ -40,7 +40,8 @@ RULE_COLUMNS={
     'pairs':{'sync_mode':"text not null default 'both'",'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",
              'a_copy_policy':"text not null default 'details'",'b_copy_policy':"text not null default 'details'",
              'c':"text not null default ''",'c_identity':"text not null default ''",
-             'c_copy_policy':"text not null default 'details'"},
+             'c_copy_policy':"text not null default 'details'",
+             'origin_affixes':"text not null default '{}'"},
     'links':{'decorated_side':"text not null default ''",'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",
              'copy_side':"text not null default ''",'busy_only':'integer not null default 0'},
     'pending':{'title_prefix':"text not null default ''",'title_suffix':"text not null default ''",'busy_only':'integer not null default 0'},
@@ -63,13 +64,29 @@ def rules_from_form(form):
     mode=form.get('sync_mode','both')
     if mode not in MODES:
         raise SyncError('Choose a sync direction.')
-    p,s=(form.get(k,'') for k in ('title_prefix','title_suffix'))
-    if any(len(x)>60 or connections.CONTROL.search(x) for x in (p,s)):
-        raise SyncError('Each title prefix or suffix must be at most 60 characters, without line breaks.')
+    p,s=normalize_affixes(*(form.get(k,'') for k in ('title_prefix','title_suffix')))
     privacy=tuple(form.get(k,'details') for k in ('a_copy_policy','b_copy_policy'))
     if any(x not in COPY_MODES for x in privacy):
         raise SyncError('Choose how much information to copy in each direction.')
-    return (mode,p.lstrip() if p.strip() else '',s.rstrip() if s.strip() else '',*privacy)
+    return (mode,p,s,*privacy)
+
+def normalize_affixes(pre, suffix):
+    if any(len(x)>60 or connections.CONTROL.search(x) for x in (pre,suffix)):
+        raise SyncError('Each title prefix or suffix must be at most 60 characters, without line breaks.')
+    return (pre.lstrip() if pre.strip() else '',suffix.rstrip() if suffix.strip() else '')
+
+def origin_affixes(form, sides, previous='{}'):
+    overrides=json.loads(previous)
+    for side in sides:
+        fields=(side+'_title_prefix',side+'_title_suffix')
+        if any(field in form for field in fields):
+            overrides[side]=normalize_affixes(*(form.get(field,'') for field in fields))
+    return serialize(overrides)
+
+def source_affixes(row):
+    fallback=(row['title_prefix'],row['title_suffix'])
+    overrides=json.loads(row['origin_affixes'])
+    return {side:tuple(overrides.get(side,fallback)) for side in 'abc'}
 
 def pair_rules(pair):
     return (pair['sync_mode'],pair['title_prefix'],pair['title_suffix'],pair['a_copy_policy'],pair['b_copy_policy'])
@@ -78,13 +95,18 @@ def configure_pair(p,form):
     rule=rules_from_form(form)
     with exclusive(),db() as c:
         row=get_pair(c,p)
+        affixes=origin_affixes(form,'abc' if row['c'] else 'ab',row['origin_affixes'])
+        # The new form edits sources individually. Preserve the old fallback
+        # for a third calendar added later, and for older clients.
+        if any(side+'_title_prefix' in form or side+'_title_suffix' in form for side in 'abc'):
+            rule=(rule[0],row['title_prefix'],row['title_suffix'],*rule[3:])
         if row['c']:
             from . import groups
-            return groups.configure(c,row,rule,form)
-        if pair_rules(row)==rule:
+            return groups.configure(c,row,rule,form,affixes)
+        if pair_rules(row)==rule and affixes==row['origin_affixes']:
             return False
-        c.execute("update pairs set sync_mode=?,title_prefix=?,title_suffix=?,a_copy_policy=?,b_copy_policy=?,auto=0,armed=0,status=? where id=?",
-                  (*rule,'Rules changed. Automatic sync is paused; run a fresh preview.',p))
+        c.execute("update pairs set sync_mode=?,title_prefix=?,title_suffix=?,a_copy_policy=?,b_copy_policy=?,origin_affixes=?,auto=0,armed=0,status=? where id=?",
+                  (*rule,affixes,'Rules changed. Automatic sync is paused; run a fresh preview.',p))
         return True
 
 
@@ -276,8 +298,9 @@ def create_pair(a,b,config,form=None,*,third=''):
     policy=groups.validate_rules(rule,form) if third else 'details'
     with exclusive(),db() as c:
         assert_free(c,names,ids)
-        return c.execute('insert into pairs(a,b,a_identity,b_identity,sync_mode,title_prefix,title_suffix,a_copy_policy,b_copy_policy,c,c_identity,c_copy_policy) '
-                         'values(?,?,?,?,?,?,?,?,?,?,?,?)',(a,b,*ids[:2],*rule,third,ids[2] if third else '',policy)).lastrowid
+        return c.execute('insert into pairs(a,b,a_identity,b_identity,sync_mode,title_prefix,title_suffix,a_copy_policy,b_copy_policy,c,c_identity,c_copy_policy,origin_affixes) '
+                         'values(?,?,?,?,?,?,?,?,?,?,?,?,?)',(a,b,*ids[:2],*rule,third,ids[2] if third else '',policy,
+                           origin_affixes(form,'abc' if third else 'ab'))).lastrowid
 
 def get_pair(c,p):
     x=c.execute('select * from pairs where id=?',(p,)).fetchone()
@@ -342,8 +365,9 @@ class Operation(NamedTuple):
     busy_only: bool = False
 
 def plan(c,p,remote,*,allow_new_links=True):
-    rule=pair_rules(get_pair(c,p))
-    direction,pre,post,privacy_a,privacy_b=rule
+    row=get_pair(c,p)
+    direction,_,_,privacy_a,privacy_b=pair_rules(row)
+    affixes=source_affixes(row)
     enabled={'a','b'} if direction=='both' else {'a'} if direction=='a_to_b' else {'b'}
     busy_sources={k for k,v in zip('ab',(privacy_a,privacy_b)) if v=='busy'}&enabled
     start,end=range_now()
@@ -363,21 +387,23 @@ def plan(c,p,remote,*,allow_new_links=True):
     exclusions=Counter(e.skip_reason or 'Unsupported event or missing information'
                        for events in snapshots.values() for e in events.values() if not valid(e))
 
-    def history_title(event,mask=False):
+    def history_title(event,mask=False,origin=None):
+        stamps={affixes[key] for key in (busy_sources or enabled)}
+        safe_stamp=affixes[origin] if origin else next(iter(stamps)) if len(stamps)==1 else ('','')
         if not valid(event):
             return ''
         if mask or busy_sources:
-            return busy_value(event.value,pre,post)['title']
+            return busy_value(event.value,*safe_stamp)['title']
         return event.value['title']
 
-    def hold(reason,event=None,mask=False):
+    def hold(reason,event=None,mask=False,origin=None):
         held.append({'reason':reason,'title':event.value['title'] if valid(event) else '',
-                     'history_title':history_title(event,mask)})
+                     'history_title':history_title(event,mask,origin)})
 
-    def skip(reason,event,mask=False):
+    def skip(reason,event,mask=False,origin=None):
         skipped[reason]+=1
         if len(skipped_examples)<35:
-            skipped_examples.append((reason,history_title(event,mask)))
+            skipped_examples.append((reason,history_title(event,mask,origin)))
 
     for item in links:
         a,b=[snapshots[s].get(item[s]) for s in 'ab']
@@ -404,16 +430,16 @@ def plan(c,p,remote,*,allow_new_links=True):
                     hold('This Busy-only placeholder cannot send edits back to the original.',copy,mask=True)
                 continue
             if src.blocks_time is False:
-                hold('The source is marked Free. Its existing copy was not changed or removed.',src,mask=True)
+                hold('The source is marked Free. Its existing copy was not changed or removed.',src,mask=True,origin=origin)
                 continue
-            pp,ss=stamp[1:] if busy_link else (pre,post)
+            pp,ss=stamp[1:] if busy_link else affixes[origin]
             desired=busy_value(src.value,pp,ss)
             next_stamp=(copy_side if pp or ss else '',pp,ss)
             if copy.value==desired and copy.blocks_time is True:
                 if changed_a or changed_b or not busy_link:
                     ops.append(Operation('record',origin,src,copy,None,copy.value,next_stamp,copy_side,True))
             elif changed[copy_side] or (busy_link and copy.blocks_time is not True):
-                hold('The destination was edited. Restore the expected Busy-only copy before syncing again.',copy,mask=True)
+                hold('The destination was edited. Restore the expected Busy-only copy before syncing again.',copy,mask=True,origin=origin)
             elif changed[origin] or not busy_link:
                 ops.append(Operation('update' if busy_link else 'mask',origin,src,copy,None,desired,next_stamp,copy_side,True))
             continue
@@ -489,7 +515,7 @@ def plan(c,p,remote,*,allow_new_links=True):
     for side in sorted(enabled):
         dest=other(side)
         lookalikes={coarse(e) for e in snapshots[dest].values() if valid(e)}
-        reverse_busy={coarse_value(busy_value(e.value,pre,post)) for e in snapshots[dest].values()
+        reverse_busy={coarse_value(busy_value(e.value,*affixes[dest])) for e in snapshots[dest].values()
                       if valid(e) and e.blocks_time is not False} if dest in busy_sources else set()
         for e in sorted(snapshots[side].values(),key=lambda x:x.id):
             if not valid(e) or e.id in known[side] or e.id in recovered[side]:
@@ -500,16 +526,16 @@ def plan(c,p,remote,*,allow_new_links=True):
             j=pend.get((side,e.id))
             busy=bool(j['busy_only']) if j else side in busy_sources
             if j and not busy and side in busy_sources:
-                hold('A previous detailed copy was not confirmed. Review it before retrying under Busy-only.',e)
+                hold('A previous detailed copy was not confirmed. Review it before retrying under Busy-only.',e,mask=True,origin=side)
                 continue
             if busy and e.blocks_time is False:
-                skip('Free events do not create Busy-only blocks',e,mask=True)
+                skip('Free events do not create Busy-only blocks',e,mask=True,origin=side)
                 continue
-            pp,ss=(j['title_prefix'],j['title_suffix']) if j else (pre,post)
+            pp,ss=(j['title_prefix'],j['title_suffix']) if j else affixes[side]
             target=(busy_value if busy else decorate)(e.value,pp,ss)
-            bare=undecorate(e.value,pp,ss)
+            stripped=(undecorate(e.value,*stamp) for stamp in {affixes[dest],(pp,ss)})
             if (coarse(e) in lookalikes or coarse(e) in reverse_busy or coarse_value(target) in lookalikes
-                    or (bare is not None and coarse_value(bare) in lookalikes)):
+                    or any(bare is not None and coarse_value(bare) in lookalikes for bare in stripped)):
                 hold('A similar appointment already exists on the other calendar. No duplicate created.',e)
                 continue
             marker=j['marker'] if j else None
@@ -565,7 +591,7 @@ def run(pair_id,*,apply=False,expected=None,auto=False,bci_choices=None,bci_dele
             remote=clients(pair,configuration())
             ops,held,exclusions,skipped,skipped_examples=plan(c,pair_id,remote,allow_new_links=not auto)
             excluded=sum(exclusions.values())
-            info=summary(ops,held,excluded,pair_rules(pair))
+            info=summary(ops,held,excluded,(*pair_rules(pair),pair['origin_affixes']))
             if not apply:
                 return info
             history.planned(c,run_id,ops,held,exclusions,skipped,skipped_examples)
