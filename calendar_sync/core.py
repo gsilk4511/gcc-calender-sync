@@ -11,6 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .providers import PROVIDERS, SyncError, require_same
+from . import connections
 
 UTC=timezone.utc
 SCHEMA="""
@@ -20,6 +21,8 @@ create table if not exists pairs(
 create table if not exists links(
  pair integer not null, a text not null, b text not null, a_sig text not null, b_sig text not null,
  primary key(pair,a), unique(pair,b));
+create table if not exists connections(
+ key text primary key, public_json text not null, sealed blob not null);
 create table if not exists pending(
  pair integer not null, side text not null, source text not null, marker text not null,
  primary key(pair,side,source));
@@ -42,7 +45,7 @@ def identity(c):
         return digest([k,c['calendar_id'].lower()])
     return digest([k,c['url'].rstrip('/')])
 
-def configuration():
+def file_configuration():
     path=os.getenv('SYNC_CALENDARS_FILE','/config/calendars.json')
     try:
         with open(path,encoding='utf8') as f:
@@ -52,6 +55,8 @@ def configuration():
         ids=set()
         for key,c in result.items():
             if not KEY.fullmatch(key) or not isinstance(c,dict) or c.get('kind') not in PROVIDERS:
+                raise ValueError
+            if any(str(field).startswith('_') for field in c):
                 raise ValueError
             fp=identity(c)
             if fp in ids:
@@ -63,8 +68,86 @@ def configuration():
             if any(not isinstance(c.get(k),str) or not c[k].strip() for k in fields):
                 raise ValueError
         return result
+    except FileNotFoundError:
+        return {}
     except (OSError,KeyError,TypeError,ValueError):
-        raise SyncError('Calendar connection file is missing or invalid. Check the sample configuration.') from None
+        raise SyncError('Calendar connection file is invalid. Check the sample configuration.') from None
+
+def configuration(c=None):
+    if c is None:
+        with db() as own:
+            return configuration(own)
+    result=file_configuration()
+    footprints={identity(item) for item in result.values()}
+    for row in c.execute('select key,public_json from connections order by key'):
+        try:
+            public=json.loads(row['public_json'])
+            fp=identity(public)
+        except (ValueError,KeyError,TypeError):
+            raise SyncError('A saved calendar connection is invalid.') from None
+        if row['key'] in result or fp in footprints:
+            raise SyncError('A saved connection duplicates a connection in the mounted file. Resolve the duplicate before syncing.')
+        result[row['key']]={**public,'_managed':True}
+        footprints.add(fp)
+    return result
+
+def provider_for(key,public):
+    if not public.get('_managed'):
+        return PROVIDERS[public['kind']](public)
+    with db() as c:
+        row=c.execute('select * from connections where key=?',(key,)).fetchone()
+    if not row:
+        raise SyncError('A saved connection was removed. Refresh and try again.')
+    profile=json.loads(row['public_json'])
+    if profile!={k:v for k,v in public.items() if k!='_managed'}:
+        raise SyncError('This connection changed. Refresh and try again.')
+    if profile['kind']=='caldav':
+        connections.verify_caldav_host(profile['url'])
+    secrets=connections.open_secret(db_path(),profile,row['sealed'])
+    return PROVIDERS[profile['kind']]({**profile,'_credentials':secrets})
+
+def in_pair(c,key):
+    return bool(c.execute('select 1 from pairs where a=? or b=?',(key,key)).fetchone())
+
+def save_connection(kind,form,existing_key=None):
+    with exclusive(),db() as c:
+        configured=configuration(c)
+        if existing_key is not None:
+            old=c.execute('select * from connections where key=?',(existing_key,)).fetchone()
+            if not old:
+                raise SyncError('Only dashboard-managed connections can be edited here.')
+            before=json.loads(old['public_json'])
+            if before['kind']!=kind:
+                raise SyncError('The provider cannot be changed on an existing connection.')
+            key=existing_key
+        else:
+            key=connections.bounded(form,'key',40)
+            if not connections.KEY_RE.fullmatch(key):
+                raise SyncError('Use a connection key starting with a lowercase letter and containing only lowercase letters, numbers, hyphens, or underscores.')
+            if key in configured:
+                raise SyncError('A connection already uses that key.')
+            old=None
+        public=connections.public_profile(kind,form)
+        signature=identity(public)
+        if any(other_key!=key and signature==identity(item) for other_key,item in configured.items()):
+            raise SyncError('This calendar already has a connection.')
+        if old and in_pair(c,key) and identity(before)!=signature:
+            raise SyncError('This connection is in a pair. Add a new connection instead of changing its calendar.')
+        supplied=all(form.get(name,'').strip() for name,*_ in connections.SECRETS[kind])
+        previous=connections.open_secret(db_path(),before,old['sealed']) if old and not supplied else None
+        private=connections.submitted_secrets(kind,form,previous=previous)
+        first=c.execute('select 1 from connections limit 1').fetchone() is None
+        token=connections.seal(db_path(),public,private,create=first)
+        c.execute('insert into connections values(?,?,?) on conflict(key) do update set public_json=excluded.public_json,sealed=excluded.sealed',
+                  (key,serialize(public),token))
+        return key
+
+def remove_connection(key):
+    with exclusive(),db() as c:
+        if in_pair(c,key):
+            raise SyncError('This connection is in a pair. It cannot be removed.')
+        if not c.execute('delete from connections where key=?',(key,)).rowcount:
+            raise SyncError('Only dashboard-managed connections can be removed here.')
 
 def db_path():
     return Path(os.getenv('SYNC_DB','/data/calendar-sync.sqlite3'))
@@ -119,7 +202,7 @@ def clients(pair,config):
     a,b=pair['a'],pair['b']
     if a not in config or b not in config or identity(config[a])!=pair['a_identity'] or identity(config[b])!=pair['b_identity']:
         raise SyncError('A connection now points to a different calendar. No sync performed.')
-    return {k:PROVIDERS[config[name]['kind']](config[name]) for k,name in (('a',a),('b',b))}
+    return {k:provider_for(name,config[name]) for k,name in (('a',a),('b',b))}
 
 def range_now():
     now=datetime.now(UTC).replace(hour=0,minute=0,second=0,microsecond=0)

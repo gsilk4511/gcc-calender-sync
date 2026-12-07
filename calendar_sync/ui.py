@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from flask import (Blueprint, abort, current_app, flash, redirect, render_template,
                    request, session, url_for)
-from . import core
+from . import core, connections
 from .providers import SyncError
 
 bp=Blueprint('calendar_sync',__name__,url_prefix='/sync',template_folder='templates')
@@ -187,6 +187,81 @@ def home():
                     and time.monotonic()-job.get('finished',0)<LAST_PREVIEW)
     return render_template('sync.html',pairs=pairs,calendars=config,
                            internal=current_app.config['SYNC_UI_ACCESS']=='internal')
+
+def permit_credentials():
+    return request.is_secure or (
+        current_app.config['SYNC_UI_ACCESS']=='internal'
+        and os.getenv('SYNC_ALLOW_INSECURE_CONNECTION_SETUP')=='1')
+
+def render_connections(*,kind=None,key=None,form=None,notice=None,status=200):
+    try:
+        records=core.configuration()
+    except SyncError as e:
+        records={}
+        notice=notice or str(e)
+    return render_template('connections.html',records=records,kind=kind,key=key,
+        values=form or {},notice=notice,kinds=connections.KINDS,fields=connections.FIELDS,
+        secret_fields=connections.SECRETS,secure_setup=permit_credentials(),plain_http=not request.is_secure),status
+
+@bp.get('/connections')
+def list_connections():
+    return render_connections()
+
+@bp.route('/connections/new/<any(outlook,google,caldav):kind>',methods=['GET','POST'])
+def new_connection(kind):
+    if request.method=='GET':
+        return render_connections(kind=kind)
+    if not permit_credentials():
+        return render_connections(kind=kind,notice='Use HTTPS to enter credentials.',status=403)
+    try:
+        core.save_connection(kind,request.form)
+        flash('Connection saved. Test access before pairing it.')
+        return redirect(url_for('calendar_sync.list_connections'))
+    except SyncError as e:
+        public={k:request.form.get(k,'') for k in ('key','label',*(x[0] for x in connections.FIELDS[kind]))}
+        return render_connections(kind=kind,form=public,notice=str(e),status=400)
+
+@bp.route('/connections/<key>/edit',methods=['GET','POST'])
+def edit_connection(key):
+    try:
+        connection=core.configuration().get(key)
+    except SyncError as e:
+        return render_connections(notice=str(e),status=400)
+    if not connection or not connection.get('_managed'):
+        abort(404)
+    kind=connection['kind']
+    if request.method=='GET':
+        return render_connections(kind=kind,key=key,form=connection)
+    if not permit_credentials():
+        return render_connections(kind=kind,key=key,form=connection,notice='Use HTTPS to enter credentials.',status=403)
+    try:
+        core.save_connection(kind,request.form,existing_key=key)
+        flash('Connection updated.')
+        return redirect(url_for('calendar_sync.list_connections'))
+    except SyncError as e:
+        public={k:request.form.get(k,'') for k in ('label',*(x[0] for x in connections.FIELDS[kind]))}
+        return render_connections(kind=kind,key=key,form=public,notice=str(e),status=400)
+
+@bp.post('/connections/<key>/<any(test,remove):action>')
+def connection_action(key,action):
+    try:
+        if action=='test':
+            connection=core.configuration().get(key)
+            if not connection:
+                raise SyncError('Connection not found.')
+            core.provider_for(key,connection).check()
+            flash('Read access confirmed. Verify write access later with a small test appointment.')
+        else:
+            if request.form.get('confirm')!='yes':
+                raise SyncError('Confirm that you want to remove this connection.')
+            core.remove_connection(key)
+            flash('Connection removed. No calendar events were changed.')
+    except SyncError as e:
+        flash(str(e))
+    except Exception as e:
+        LOG.warning('Connection check failed (%s)',type(e).__name__)
+        flash('Provider validation failed. Check the calendar ID, credentials and access grants.')
+    return redirect(url_for('calendar_sync.list_connections'))
 
 @bp.post('/pairs')
 def add():

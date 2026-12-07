@@ -33,6 +33,10 @@ def required(key):
         raise SyncError('A provider credential environment variable is missing.')
     return value
 
+def credential(c,name,env_key):
+    value=c.get('_credentials',{}).get(name)
+    return value if value else required(c.get(env_key))
+
 def part(value):
     return quote(str(value), safe='')
 
@@ -129,9 +133,12 @@ class Graph(OAuth):
         if not re.fullmatch(r'[a-zA-Z0-9.-]+', tenant):
             raise SyncError('Invalid Microsoft tenant identifier.')
         resp = self.request('POST', f'https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token',
-            data={'client_id': self.c['client_id'], 'client_secret': required(self.c['secret_env']),
+            data={'client_id': self.c['client_id'], 'client_secret': credential(self.c,'client_secret','secret_env'),
                   'scope': 'https://graph.microsoft.com/.default', 'grant_type': 'client_credentials'})
         return self.json(resp)['access_token']
+
+    def check(self):
+        self.api('GET',self.base,params={'$select':'id,name'},headers=self.pref)
 
     def parse(self, x):
         value = None
@@ -208,9 +215,12 @@ class Google(OAuth):
 
     def fetch_token(self):
         response = self.request('POST','https://oauth2.googleapis.com/token',
-            data={'client_id':self.c['client_id'],'client_secret':required(self.c['secret_env']),
-                  'refresh_token':required(self.c['refresh_token_env']),'grant_type':'refresh_token'})
+            data={'client_id':self.c['client_id'],'client_secret':credential(self.c,'client_secret','secret_env'),
+                  'refresh_token':credential(self.c,'refresh_token','refresh_token_env'),'grant_type':'refresh_token'})
         return self.json(response)['access_token']
+
+    def check(self):
+        self.api('GET',self.base,params={'maxResults':1})
 
     def parse(self, x):
         value = None
@@ -282,12 +292,20 @@ class CalDAV(HTTP):
         safe_url(self.base,self.base)
         self.directory=u.path
         self.zone=ZoneInfo(c.get('timezone','America/New_York'))
-        self.auth=(c['username'],required(c['password_env']))
+        self.auth=(c['username'],credential(c,'password','password_env'))
 
     def call(self,method,url,**kw):
         if url!=self.base:
             safe_url(url,self.base,directory=self.directory)
         return self.request(method,url,auth=self.auth,**kw)
+
+    def check(self):
+        from defusedxml.ElementTree import fromstring
+        r=self.call('PROPFIND',self.base,accepted=(207,),headers={'Depth':'0','Content-Type':'application/xml'},
+            data='<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>')
+        result=fromstring(r.content)
+        if result.find('.//{urn:ietf:params:xml:ns:caldav}calendar') is None:
+            raise SyncError('CalDAV responded, but this URL is not a calendar collection.')
 
     def decode(self, href, blob, etag):
         from icalendar import Calendar

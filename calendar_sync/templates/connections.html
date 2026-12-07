@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Connections · GCC Calendar Sync</title>
+<style>
+:root{color-scheme:light;--navy:#142538;--text:#1c3247;--muted:#53687d;--line:#dce4eb;--blue:#155baa;--bg:#f3f7fb}
+*{box-sizing:border-box}
+body{background:var(--bg);font:16px/1.45 system-ui,sans-serif;color:var(--text);margin:0}
+header{background:var(--navy);color:white;padding:24px 5%;display:flex;gap:16px;align-items:center;justify-content:space-between}
+header p{color:#c9d9ed;margin:4px 0 0}main{max-width:980px;margin:auto;padding:28px 18px}
+section,article,.notice{background:#fff;border:1px solid var(--line);border-radius:12px;padding:20px;margin:0 0 16px}
+h1,h2,h3,p{margin:0 0 10px}h1{font-size:24px}h2{font-size:20px}h3{font-size:17px}
+small,.muted,.hint{color:var(--muted)}.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+a,button{color:var(--blue)}a.button,button{background:white;border:1px solid #a9bfd4;border-radius:7px;padding:9px 13px;text-decoration:none;font:600 14px system-ui;cursor:pointer;display:inline-block}
+button.primary{background:var(--blue);border-color:var(--blue);color:white}
+header a{color:white}.hint{display:block;font-size:14px;margin-top:3px}.warning{background:#fff6e4;border-color:#f0d797}
+label:not(.inline){display:block;font-weight:600;margin:0 0 13px}
+input:not([type=checkbox]){display:block;width:100%;border:1px solid #9aafc4;border-radius:7px;padding:8px;margin-top:4px;font:inherit}
+.pill{padding:3px 8px;background:#edf3f8;border-radius:999px;font-size:13px}.pill.right{margin-left:auto}
+form.inline{display:inline}.danger{color:#86302f}.section-break{margin-top:22px}.actions{margin-top:15px}
+</style>
+</head>
+<body>
+<header><div><h1>Calendar connections</h1><p>Granite City Cyber · two-way calendar bridge</p></div>
+<a href="{{ url_for('calendar_sync.home') }}">Back to sync pairs</a></header>
+<main>
+{% macro csrf() %}<input type="hidden" name="csrf" value="{{ session.csrf }}">{% endmacro %}
+{% if notice %}<p class="notice warning" role="alert">{{ notice }}</p>{% endif %}
+{% for message in get_flashed_messages() %}<p class="notice" role="status">{{ message }}</p>{% endfor %}
+{% if kind %}
+<section>
+<h2>{{ 'Edit' if key else 'Add' }} {{ kinds[kind] }}</h2>
+{% if not secure_setup %}
+<p class="notice warning">Credential setup requires HTTPS. If this is an isolated trusted LAN or VPN, your operator can explicitly opt in to setup over HTTP. See the setup guide in the app repository.</p>
+<a href="{{ url_for('calendar_sync.list_connections') }}">Back to connections</a>
+{% else %}
+{% if plain_http %}<p class="notice warning">This connection is not encrypted in transit. Enter credentials only from your isolated admin LAN or VPN.</p>{% endif %}
+<form method="post">{{ csrf() }}
+{% if not key %}
+<label>Connection key
+<input name="key" value="{{ values.get('key','') }}" required maxlength="40" pattern="[a-z][a-z0-9_\-]{0,39}" placeholder="team_outlook">
+<span class="hint">A short permanent ID. Use lowercase letters, numbers, hyphens or underscores.</span></label>
+{% endif %}
+<label>Display name<input name="label" required maxlength="80" value="{{ values.get('label','') }}" placeholder="Team calendar"></label>
+{% for field,name,hint,default in fields[kind] %}
+<label>{{ name }}<input name="{{ field }}" required maxlength="2048" value="{{ values.get(field,default) }}">
+<span class="hint">{{ hint }}</span></label>
+{% endfor %}
+<h3 class="section-break">Provider credentials</h3>
+{% if key %}<p class="muted">Leave a credential blank to keep the saved value.</p>{% endif %}
+{% for field,name,hint in secret_fields[kind] %}
+<label>{{ name }}<input name="{{ field }}" type="password" {% if not key %}required{% endif %} maxlength="8192" autocomplete="new-password">
+<span class="hint">{{ hint }}</span></label>
+{% endfor %}
+<div class="row actions"><button class="primary">Save connection</button>
+<a href="{{ url_for('calendar_sync.list_connections') }}">Cancel</a></div>
+</form>
+{% endif %}
+</section>
+{% else %}
+<section>
+<h2>Add a calendar</h2>
+<p class="muted">Choose a provider, enter the account and calendar details, then test access before you pair it.</p>
+{% if not secure_setup %}<p class="notice warning">Use HTTPS to enter credentials. The UI will not accept secrets over HTTP unless the operator explicitly opts in for an isolated LAN or VPN.</p>{% endif %}
+<div class="row">{% for k,name in kinds.items() %}<a class="button" href="{{ url_for('calendar_sync.new_connection',kind=k) }}">{{ name }}</a>{% endfor %}</div>
+</section>
+<h2>Saved connections</h2>
+{% if not records %}<p class="muted">No calendars configured yet.</p>{% endif %}
+{% for k,c in records.items() %}
+<article>
+<div class="row"><h3>{{ c.get('label',k) }}</h3><span class="pill right">{{ kinds[c.kind] }}</span></div>
+<p class="muted">{{ k }} · {{ 'Dashboard-managed' if c.get('_managed') else 'From config file (read-only here)' }}</p>
+<div class="row">
+<form class="inline" method="post" action="{{ url_for('calendar_sync.connection_action',key=k,action='test') }}">{{ csrf() }}<button>Test read access</button></form>
+{% if c.get('_managed') %}
+<a class="button" href="{{ url_for('calendar_sync.edit_connection',key=k) }}">Edit connection</a>
+<details><summary class="danger">Remove…</summary><form method="post" action="{{ url_for('calendar_sync.connection_action',key=k,action='remove') }}">{{ csrf() }}
+<label class="inline"><input type="checkbox" name="confirm" value="yes" required> Remove this saved connection</label>
+<button class="danger">Remove</button></form></details>
+{% endif %}
+</div>
+</article>
+{% endfor %}
+{% endif %}
+</main></body></html>

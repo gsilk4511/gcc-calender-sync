@@ -15,7 +15,7 @@ a{color:var(--blue)}.muted,small{color:var(--muted)}label{font-weight:600;displa
 select,input:not([type=checkbox]){display:block;width:100%;padding:10px;margin-top:5px;border:1px solid #98abc0;border-radius:7px;background:#fff;font:inherit}
 button,.button{color:white;background:var(--blue);border:1px solid var(--blue);padding:9px 13px;border-radius:7px;font:600 14px system-ui;cursor:pointer;text-decoration:none;display:inline-block}
 .ghost{color:var(--blue);border-color:#a9bfd4;background:#fff}
-header .ghost{color:white;background:transparent}.pill{font-size:13px;padding:3px 9px;border-radius:999px;background:#e8f1fa;white-space:nowrap}
+header .ghost{color:white;background:transparent}.header-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.pill{font-size:13px;padding:3px 9px;border-radius:999px;background:#e8f1fa;white-space:nowrap}
 .alert{background:#fff6e4}.success{background:#e8f4eb}.scroller{overflow:auto}ul{margin:8px 0;padding-left:22px}
 table{border-collapse:collapse;width:100%;margin:10px 0}td,th{text-align:left;border-bottom:1px solid var(--line);padding:8px}
 td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.login button{margin-top:14px}.dim{font-size:14px}
@@ -24,7 +24,7 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 <body>
 <header>
  <div><h1>Calendar Sync</h1><p>Granite City Cyber · two-way calendar bridge</p></div>
- {% if internal %}<span class="pill" style="color:#142538">Internal access</span>{% elif not login %}<form method="post" action="{{ url_for('calendar_sync.logout') }}"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button class="ghost">Sign out</button></form>{% endif %}
+ {% if not login %}<div class="header-tools"><a class="button ghost" href="{{ url_for('calendar_sync.list_connections') }}">Connections</a>{% if internal %}<span class="pill" style="color:#142538">Internal access</span>{% else %}<form method="post" action="{{ url_for('calendar_sync.logout') }}"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button class="ghost">Sign out</button></form>{% endif %}</div>{% endif %}
 </header>
 <main>
 {% macro token() %}<input type="hidden" name="csrf" value="{{ session.csrf }}">{% endmacro %}
@@ -46,7 +46,7 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
  {% for key,c in calendars.items() %}<option value="{{ key }}">{{ c.label|default(key) }} · {{ c.kind }}</option>{% endfor %}
 </select></label>
 {% endfor %}<button>Create pair</button></form>
-{% else %}<p>Configure at least two calendar connections in the server’s calendars.json file.</p>{% endif %}
+{% else %}<p>Add at least two calendars under <a href="{{ url_for('calendar_sync.list_connections') }}">Connections</a> to create a pair.</p>{% endif %}
 <p class="muted dim">Appointments without guests only. Private events, meetings and recurrence are skipped. Deletions never propagate.</p>
 </article>
 {% for p in pairs %}
