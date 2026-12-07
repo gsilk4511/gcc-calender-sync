@@ -56,6 +56,7 @@ class Event:
     value: dict | None
     version: str = ''
     marker: str = ''
+    blocks_time: bool | None = None
 
 def normalized(title, start, end, *, all_day=False, location=''):
     if all_day:
@@ -118,7 +119,7 @@ class Graph(OAuth):
     ambiguous_create_hold = True
     origin = 'https://graph.microsoft.com'
     fields = ('id,subject,start,end,isAllDay,location,attendees,isCancelled,sensitivity,'
-              'type,recurrence,isOnlineMeeting,isOrganizer,changeKey,transactionId')
+              'type,recurrence,isOnlineMeeting,isOrganizer,changeKey,transactionId,showAs')
     pref = {'Prefer': 'outlook.timezone="UTC", IdType="ImmutableId"'}
 
     def __init__(self, c):
@@ -163,7 +164,9 @@ class Graph(OAuth):
                     return Event(x['id'], None, resource_version(x), x.get('transactionId') or '')
             value = normalized(x.get('subject'), start, end, all_day=x.get('isAllDay', False),
                                location=(x.get('location') or {}).get('displayName'))
-        return Event(x['id'], value, resource_version(x), x.get('transactionId') or '')
+        availability=x.get('showAs')
+        return Event(x['id'], value, resource_version(x), x.get('transactionId') or '',
+                     False if availability=='free' else True if availability in ('busy','oof','tentative','workingElsewhere') else None)
 
     def snapshot(self, start, end):
         url = self.base + '/calendarView'
@@ -189,13 +192,15 @@ class Graph(OAuth):
             **{k:{'dateTime':v[k]+'T00:00:00' if allday else v[k][:-1],
                   'timeZone':self.windows_zone if allday else 'UTC'} for k in ('start','end')}}
 
-    def create(self, value, marker):
+    def create(self, value, marker, *, busy_only=False):
         data = self.payload(value)
+        if busy_only:
+            data['showAs']='busy'
         data['transactionId'] = marker
         r = self.api('POST',self.base+'/events',accepted=(201,),json=data,headers=self.pref)
         return self.json(r)['id']
 
-    def update(self, expected, value):
+    def update(self, expected, value, *, busy_only=False):
         current = self.get(expected.id)
         require_same(expected, current)
         if not current.version:
@@ -203,7 +208,10 @@ class Graph(OAuth):
         headers = dict(self.pref)
         if current.version.startswith(('W/"','"')):
             headers['If-Match'] = current.version
-        self.api('PATCH',self.base+'/events/'+part(expected.id),json=self.payload(value),headers=headers)
+        payload=self.payload(value)
+        if busy_only:
+            payload['showAs']='busy'
+        self.api('PATCH',self.base+'/events/'+part(expected.id),json=payload,headers=headers)
 
 class Google(OAuth):
     origin = 'https://www.googleapis.com'
@@ -236,7 +244,7 @@ class Google(OAuth):
             elif 'dateTime' in ss and 'dateTime' in ee:
                 value = normalized(x.get('summary'),dt(ss['dateTime']),dt(ee['dateTime']),location=x.get('location'))
         marker = x['id'][3:] if re.fullmatch(r'gcc[0-9a-f]{32}',x['id']) else ''
-        return Event(x['id'],value,resource_version(x),marker)
+        return Event(x['id'],value,resource_version(x),marker,x.get('transparency','opaque')!='transparent')
 
     def snapshot(self, start, end):
         params={'timeMin':iso(start),'timeMax':iso(end),'singleEvents':'true','showDeleted':'false','maxResults':250}
@@ -259,26 +267,32 @@ class Google(OAuth):
         return {'summary':value['title'],'location':value['location'],
                 **{k:{field:value[k]} for k in ('start','end')}}
 
-    def create(self, value, marker):
+    def create(self, value, marker, *, busy_only=False):
         key='gcc'+marker
+        payload=self.payload(value)
+        if busy_only:
+            payload['transparency']='opaque'
         r=self.api('POST',self.base,accepted=(200,201,409),params={'sendUpdates':'none'},
-                   json={**self.payload(value),'id':key})
+                   json={**payload,'id':key})
         if r.status_code==409:
             old=self.get(key)
-            if not old or old.value!=value:
+            if not old or old.value!=value or (busy_only and old.blocks_time is not True):
                 raise SyncError('Google copy already exists but differs. No overwrite performed.')
         return key
 
-    def update(self, expected, value):
+    def update(self, expected, value, *, busy_only=False):
         current=self.get(expected.id)
         require_same(expected,current)
         if not current.version:
             raise SyncError('Google did not provide an event version. No overwrite performed.')
+        payload=self.payload(value)
+        if busy_only:
+            payload['transparency']='opaque'
         self.api('PATCH',self.base+'/'+part(expected.id),headers={'If-Match':current.version},
-                 params={'sendUpdates':'none'},json=self.payload(value))
+                 params={'sendUpdates':'none'},json=payload)
 
 def require_same(expected,current):
-    if not current or current.value is None or current.value!=expected.value or current.version!=expected.version:
+    if not current or current.value is None or current.value!=expected.value or current.version!=expected.version or current.blocks_time!=expected.blocks_time:
         raise SyncError('An appointment changed since the scan. Run Preview again.')
 
 class CalDAV(HTTP):
@@ -329,7 +343,8 @@ class CalDAV(HTTP):
                     s=s if s.tzinfo else s.replace(tzinfo=self.zone)
                     e=e if e.tzinfo else e.replace(tzinfo=self.zone)
                 value=normalized(event.get('SUMMARY'),s,e,all_day=allday,location=event.get('LOCATION'))
-            return Event(href,value,etag,m.group(1) if m else ''),cal,event
+            return Event(href,value,etag,m.group(1) if m else '',
+                         string(event.get('TRANSP','OPAQUE')).upper()!='TRANSPARENT'),cal,event
         except (ValueError,TypeError,KeyError):
             raise SyncError('CalDAV returned an unsupported calendar object. No changes applied to that object.') from None
 
@@ -369,36 +384,38 @@ class CalDAV(HTTP):
         return self.load(key)[0]
 
     @staticmethod
-    def fill(event,value):
+    def fill(event,value,*,busy_only=False):
         for k in ('SUMMARY','LOCATION','DTSTART','DTEND','DURATION','DTSTAMP'):
             event.pop(k,None)
         event.add('summary',value['title']); event.add('location',value['location'])
         parse=date.fromisoformat if value['all_day'] else dt
         event.add('dtstart',parse(value['start'])); event.add('dtend',parse(value['end']))
         event.add('dtstamp',datetime.now(UTC))
+        if busy_only:
+            event.pop('TRANSP',None); event.add('transp','OPAQUE')
 
-    def create(self,value,marker):
+    def create(self,value,marker,*,busy_only=False):
         from icalendar import Calendar, Event as Component
         key=self.base+'gcc-'+marker+'.ics'
         cal=Calendar(); cal.add('prodid','-//GCC//Calendar Sync//EN'); cal.add('version','2.0')
         event=Component(); event.add('uid','gcc-'+marker+'@calendar-bridge')
-        self.fill(event,value); cal.add_component(event)
+        self.fill(event,value,busy_only=busy_only); cal.add_component(event)
         response=self.call('PUT',key,accepted=(200,201,204,412),data=cal.to_ical(),
                            headers={'If-None-Match':'*','Content-Type':'text/calendar; charset=utf-8'})
         if response.status_code==412:
             current=self.get(key)
-            if not current or current.marker!=marker or current.value!=value:
+            if not current or current.marker!=marker or current.value!=value or (busy_only and current.blocks_time is not True):
                 raise SyncError('CalDAV copy already exists but differs. No overwrite performed.')
         return key
 
-    def update(self,expected,value):
+    def update(self,expected,value,*,busy_only=False):
         current,cal,event=self.load(expected.id)
         require_same(expected,current)
         if not current.version or current.version.startswith('W/'):
             raise SyncError('CalDAV did not provide a strong version tag. No overwrite performed.')
         number=int(event.get('SEQUENCE',0))+1
         event.pop('SEQUENCE',None); event.add('sequence',number)
-        self.fill(event,value)
+        self.fill(event,value,busy_only=busy_only)
         self.call('PUT',expected.id,accepted=(200,201,204),data=cal.to_ical(),
                   headers={'If-Match':current.version,'Content-Type':'text/calendar; charset=utf-8'})
 

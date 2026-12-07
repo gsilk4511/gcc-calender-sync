@@ -185,7 +185,7 @@ def home():
         job=p['job']
         p['fresh']=(job.get('mode')=='preview' and job.get('value')
                     and time.monotonic()-job.get('finished',0)<LAST_PREVIEW)
-    return render_template('sync.html',pairs=pairs,calendars=config,modes=core.MODES,
+    return render_template('sync.html',pairs=pairs,calendars=config,modes=core.MODES,copy_modes=core.COPY_MODES,
                            internal=current_app.config['SYNC_UI_ACCESS']=='internal')
 
 def permit_credentials():

@@ -53,6 +53,10 @@ When creating a pair, choose **Two-way**, **First → second**, or **Second → 
 
 Optionally enter a **Title prefix** or **Title suffix**, including any space you want before or after the event title (for example, prefix `[Work] ` and suffix ` (Syncro)`). Preview shows the destination title. The rule applies to **new copies**. Existing titles aren’t mass-renamed. Each copy keeps its original decoration on later updates; edits flowing back in two-way mode do not carry the added text into the original. If someone removes the decoration on a linked copy, it is held until the text is restored.
 
+Choose **Busy-only** separately for first → second or second → first. Instead of the original title and location, the new copy uses your prefix + `Busy` + your suffix (for example `[Work] Busy (Syncro)`) and explicitly blocks that time. Choose labels that are safe for the people who can see the destination calendar. Free source events are skipped when creating new Busy-only copies. Edits to a Busy-only copy never flow back into the original, even in a two-way pair; genuine appointments can still sync in the other direction according to that direction’s rules.
+
+When you turn Busy-only on for an existing pair, the preview can propose masking older *unchanged, identifiable bridge copies* in that direction. It will not overwrite a calendar original, an independently edited copy, or an item whose origin is uncertain. Those items are held for review; they may still show their prior details until you address them. Previously masked copies are not automatically made detailed if you later turn Busy-only off. No event deletions are applied.
+
 Saving changed rules pauses automatic sync and invalidates prior previews. Review and apply a fresh preview, then re-enable the worker for that pair if desired. Existing pairs upgrade to their previous two-way behavior without a decoration. Keep the database volume, and if you run the separate worker, stop it before upgrading and redeploy both services on the same image.
 
 ## What will sync, and what won’t

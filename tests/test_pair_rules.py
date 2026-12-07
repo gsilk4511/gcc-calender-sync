@@ -125,7 +125,7 @@ class RulesTest(unittest.TestCase):
         self.a.set('a',appointment());self.b.set('b',appointment())
         self.assertEqual(self.sync()['writes'],0)
         with core.db() as db:
-            self.assertEqual(core.pair_rules(core.get_pair(db,1)),('both','',''))
+            self.assertEqual(core.pair_rules(core.get_pair(db,1)),('both','','','details','details'))
             self.assertEqual(db.execute('select decorated_side from links').fetchone()[0],'')
         self.b.set('b',appointment('Changed after upgrade',3))
         self.assertEqual(self.sync()['applied'],1)
@@ -150,4 +150,4 @@ class RulesUITest(unittest.TestCase):
             self.assertEqual(web.post('/sync/pairs/1/settings',data={'csrf':csrf,'sync_mode':'b_to_a',
                          'title_prefix':'','title_suffix':'-new'}).status_code,302)
             with core.db() as db:
-                self.assertEqual(core.pair_rules(core.get_pair(db,1)),('b_to_a','','-new'))
+                self.assertEqual(core.pair_rules(core.get_pair(db,1)),('b_to_a','','-new','details','details'))

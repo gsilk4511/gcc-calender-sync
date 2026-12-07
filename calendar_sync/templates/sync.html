@@ -28,7 +28,7 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 </header>
 <main>
 {% macro token() %}<input type="hidden" name="csrf" value="{{ session.csrf }}">{% endmacro %}
-{% macro pair_fields(options, initial) %}
+{% macro pair_fields(options, copy_options, initial) %}
 <div class="row actions">
 <label class="grow">Sync direction<select name="sync_mode">
 {% for k,v in options.items() %}<option value="{{ k }}" {% if k==initial.get('sync_mode','both') %}selected{% endif %}>{{ v }}</option>{% endfor %}
@@ -36,7 +36,14 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 <label class="grow">Title prefix (optional)<input name="title_prefix" maxlength="60" value="{{ initial.get('title_prefix','') }}" placeholder="[Work] "></label>
 <label class="grow">Title suffix (optional)<input name="title_suffix" maxlength="60" value="{{ initial.get('title_suffix','') }}" placeholder=" (Syncro)"></label>
 </div>
-<p class="muted dim">Type any space you want between the added text and the event title. Applies to new copies only; existing titles aren’t renamed when you save these settings.</p>
+<div class="row actions">
+{% for field, label in [('a_copy_policy','What to copy: first → second'),('b_copy_policy','What to copy: second → first')] %}
+<label class="grow">{{ label }}<select name="{{ field }}">
+{% for k,v in copy_options.items() %}<option value="{{ k }}" {% if k==initial.get(field,'details') %}selected{% endif %}>{{ v }}</option>{% endfor %}
+</select></label>
+{% endfor %}
+</div>
+<p class="muted dim">Type any space you want around your prefix or suffix. Busy-only uses those same additions around “Busy”, without the title or location. Preview shows existing copies eligible for masking before they change.</p>
 {% endmacro %}
 {% if login %}
 <article class="login"><h2>Operator sign-in</h2>{% if notice %}<p role="alert">{{ notice }}</p>{% endif %}
@@ -55,7 +62,7 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
  <option value="" selected disabled>Choose a calendar</option>
  {% for key,c in calendars.items() %}<option value="{{ key }}">{{ c.label|default(key) }} · {{ c.kind }}</option>{% endfor %}
 </select></label>
-{% endfor %}</div>{{ pair_fields(modes,{}) }}<button>Create pair</button></form>
+{% endfor %}</div>{{ pair_fields(modes,copy_modes,{}) }}<button>Create pair</button></form>
 {% else %}<p>Add at least two calendars under <a href="{{ url_for('calendar_sync.list_connections') }}">Connections</a> to create a pair.</p>{% endif %}
 <p class="muted dim">Appointments without guests only. Private events, meetings and recurrence are skipped. Deletions never propagate.</p>
 </article>
@@ -68,10 +75,10 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 {% if j.running %}<p class="notice">Checking both calendars. <a href="{{ url_for('calendar_sync.home') }}">Refresh</a> to see the result.</p>{% endif %}
 {% if j.error %}<p role="alert" class="notice alert">{{ j.error }}</p>{% endif %}
 {% if j.mode=='apply' and value %}<p class="notice success">{{ value.applied }} operations applied. {{ value.held_count }} held for review.</p>{% endif %}
-<p class="muted dim">{{ modes[p.sync_mode] }}{% if p.title_prefix or p.title_suffix %} · New copies: {{ p.title_prefix }}Event title{{ p.title_suffix }}{% endif %}</p>
+<p class="muted dim">{{ modes[p.sync_mode] }}{% if p.a_copy_policy=='busy' and p.sync_mode!='b_to_a' %} · First → second: Busy-only{% endif %}{% if p.b_copy_policy=='busy' and p.sync_mode!='a_to_b' %} · Second → first: Busy-only{% endif %}{% if p.title_prefix or p.title_suffix %} · New copies: {{ p.title_prefix }}Event title{{ p.title_suffix }}{% endif %}</p>
 <details class="pair-settings"><summary>Pair settings</summary>
 <form method="post" action="{{ url_for('calendar_sync.pair_settings',p=p.id) }}">{{ token() }}
-{{ pair_fields(modes,p) }}
+{{ pair_fields(modes,copy_modes,p) }}
 <button class="ghost">Save settings</button>
 </form></details>
 <div class="row">
@@ -88,7 +95,7 @@ td:nth-child(2){white-space:nowrap}.login{max-width:460px;margin:30px auto}.logi
 {% if value.entries %}<div class="scroller"><table>
 <thead><tr><th>Action</th><th>Direction</th><th>Destination title</th><th>Start (UTC or all-day date)</th></tr></thead>
 <tbody>{% for e in value.entries %}
-<tr><td>{{ {'create':'Copy','update':'Update','record':'Record link'}[e.op] }}</td>
+<tr><td>{{ {'create':'Copy','update':'Update','record':'Record link','mask':'Make Busy-only'}[e.op] }}</td>
 <td>{{ 'First → Second' if e.side=='a' else 'Second → First' }}</td><td>{{ e.title or '(Untitled)' }}</td><td>{{ e.start }}</td></tr>
 {% endfor %}</tbody></table></div>{% endif %}
 {% if value.total>100 %}<p class="dim muted">Showing the first 100 operations. Shorten the window if you need a smaller preview.</p>{% endif %}
