@@ -35,6 +35,9 @@ def validate_rules(rule, form):
 
 
 def configure(db, row, rule, form):
+    from . import bci_group
+    if c.configuration(db).get(row['c'],{}).get('kind')=='bci':
+        bci_group.validate(rule,form)
     policy = validate_rules(rule, form)
     if (*c.pair_rules(row), row['c_copy_policy']) == (*rule, policy):
         return False
@@ -52,6 +55,8 @@ def expand(pair_id, third, form):
         cfg = c.configuration(db)
         if third not in cfg:
             raise SyncError('Select a configured third calendar.')
+        if cfg[third]['kind']=='bci':
+            raise SyncError('Start a dedicated Outlook dispatch group for BCI Ops. Existing pair links cannot be reused.')
         if any(row[s] not in cfg or c.identity(cfg[row[s]]) != row[s+'_identity'] for s in 'ab'):
             raise SyncError('A connection now points to a different calendar. No changes made.')
         identity = c.identity(cfg[third])

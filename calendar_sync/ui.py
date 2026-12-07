@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 
 from flask import (Blueprint, abort, current_app, flash, redirect, render_template,
                    request, session, url_for)
-from . import core, connections, microsoft, history, groups
+from . import core, connections, microsoft, history, groups, bci_group
 from .providers import SyncError
 
 bp=Blueprint('calendar_sync',__name__,url_prefix='/sync',template_folder='templates')
@@ -154,10 +154,10 @@ def load_job(p):
     with LOCK:
         return dict(JOBS.get(p,{}))
 
-def enqueue(p,mode,expected=None):
+def enqueue(p,mode,expected=None,*,bci_choices=None,bci_deletes=()):
     def work():
         try:
-            value=core.run(p,apply=mode=='apply',expected=expected)
+            value=core.run(p,apply=mode=='apply',expected=expected,bci_choices=bci_choices,bci_deletes=bci_deletes)
             update={'value':value}
         except SyncError as e:
             update={'error':str(e)}
@@ -169,7 +169,7 @@ def enqueue(p,mode,expected=None):
     with LOCK:
         if any(j['running'] for j in JOBS.values()):
             raise SyncError('Another job is already running.')
-        JOBS[p]={'running':True,'mode':mode}
+        JOBS[p]={'running':True,'mode':mode,'bci_choices':bci_choices,'bci_deletes':bci_deletes}
         POOL.submit(work)
 
 @bp.get('/',strict_slashes=False)
@@ -184,11 +184,12 @@ def home():
     free={k:v for k,v in config.items() if k not in used}
     for p in pairs:
         p['names']={side:config.get(p[side],{}).get('label',p[side]) for side in 'abc' if p[side]}
+        p['is_bci']=config.get(p['c'],{}).get('kind')=='bci'
         p['job']=load_job(p['id'])
         job=p['job']
         p['fresh']=(job.get('mode')=='preview' and job.get('value')
                     and time.monotonic()-job.get('finished',0)<LAST_PREVIEW)
-    return render_template('sync.html',pairs=pairs,calendars=free,modes=core.MODES,copy_modes=core.COPY_MODES,group_mode=groups.MODE_LABEL,
+    return render_template('sync.html',pairs=pairs,calendars=free,modes=core.MODES,copy_modes=core.COPY_MODES,group_mode=groups.MODE_LABEL,bci_mode=bci_group.MODE,
                            internal=current_app.config['SYNC_UI_ACCESS']=='internal')
 
 def permit_credentials():
@@ -210,7 +211,7 @@ def render_connections(*,kind=None,key=None,form=None,notice=None,status=200):
 def list_connections():
     return render_connections()
 
-@bp.route('/connections/new/<any(outlook,google,caldav):kind>',methods=['GET','POST'])
+@bp.route('/connections/new/<any(outlook,google,caldav,bci):kind>',methods=['GET','POST'])
 def new_connection(kind):
     if request.method=='GET':
         return render_connections(kind=kind)
@@ -359,7 +360,7 @@ def run_history(p):
         config={}
     names=[config.get(pair[k],{}).get('label',pair[k]) for k in 'abc' if pair[k]]
     return render_template('history.html',pair=pair,names=names,runs=runs,page=page,has_more=has_more,
-                           modes={**core.MODES,'group':groups.MODE_LABEL},limit=history.LIMIT)
+                           modes={**core.MODES,'group':groups.MODE_LABEL,'bci':bci_group.MODE},limit=history.LIMIT)
 
 @bp.post('/pairs/<int:p>/settings')
 def pair_settings(p):
@@ -394,7 +395,20 @@ def pair_action(p,action):
         with core.db() as c:
             pair=core.get_pair(c,p)
         if action=='preview':
-            enqueue(p,'preview')
+            choices={k[6:]:request.form[k] for k in request.form if k.startswith('order_') and request.form[k]}
+            deletes=tuple(request.form.getlist('confirm_delete'))
+            if len(choices)>100 or len(deletes)>100 or any(not re.fullmatch(r'[0-9a-f]{64}',k) for k in (*choices,*deletes)):
+                raise SyncError('Invalid BCI review selection. Open a fresh preview.')
+            if choices or deletes:
+                if not pair['c'] or core.configuration().get(pair['c'],{}).get('kind')!='bci':
+                    raise SyncError('These review selections only apply to a BCI dispatch group.')
+                j=load_job(p)
+                val=j.get('value') or {}
+                if j.get('mode')!='preview' or time.monotonic()-j.get('finished',0)>LAST_PREVIEW or not eq(request.form.get('review',''),val.get('fingerprint','-')):
+                    raise SyncError('Open a fresh preview before approving individual BCI changes.')
+                if set(choices)-{x['key'] for x in val.get('bci_choices',())} or set(deletes)-{x['key'] for x in val.get('bci_delete_reviews',())}:
+                    raise SyncError('This booking is not part of the current BCI review.')
+            enqueue(p,'preview',bci_choices=choices,bci_deletes=deletes)
         elif action=='apply':
             j=load_job(p)
             expected=request.form.get('plan','')
@@ -402,7 +416,7 @@ def pair_action(p,action):
                 or time.monotonic()-j.get('finished',0)>LAST_PREVIEW
                 or not eq(expected,j['value']['fingerprint'])):
                 raise SyncError('Run a fresh preview and review it before applying.')
-            enqueue(p,'apply',expected)
+            enqueue(p,'apply',expected,bci_choices=j.get('bci_choices'),bci_deletes=j.get('bci_deletes',()))
         else:
             with core.exclusive(),core.db() as c:
                 if action=='enable' and (not core.get_pair(c,p)['armed'] or request.form.get('confirm')!='yes'):

@@ -24,7 +24,7 @@ ul{margin:8px 0;padding-left:22px}.time{white-space:nowrap}.nav{justify-content:
 <h2>{{ names|join(' ↔ ') }}</h2>
 <p class="muted">Latest {{ limit }} manual and automatic apply attempts. Read-only previews aren’t logged.</p>
 {% set states={'running':'Running','completed':'Completed','partial':'Stopped after attempted writes','failed':'Failed','interrupted':'Interrupted'} %}
-{% set kinds={'create':'Copy','update':'Update','mask':'Make Busy-only','record':'Record link','held':'Held','skipped':'Skipped'} %}
+{% set kinds={'create':'Copy','update':'Update','mask':'Make Busy-only','record':'Record link','held':'Held','skipped':'Skipped','delete':'Delete/unschedule','recover':'Confirm prior copy','baseline':'Confirm linked state','close':'Close link'} %}
 {% if not runs %}<p class="notice">No runs logged yet. Apply a preview to start the history.</p>{% endif %}
 {% for run in runs %}
 <article>

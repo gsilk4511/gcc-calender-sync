@@ -1,5 +1,6 @@
 """Provider adapters. All mutations target explicit operator-configured calendars."""
 import os
+import html
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
@@ -58,6 +59,9 @@ class Event:
     marker: str = ''
     blocks_time: bool | None = None
     skip_reason: str = ''
+    crew: tuple = ()
+    bci_kind: str = ''
+    workorder: str = ''
 
 def normalized(title, start, end, *, all_day=False, location=''):
     if all_day:
@@ -115,6 +119,32 @@ class OAuth(HTTP):
                 if e.status != 401 or attempt:
                     raise
                 self.token = self.fetch_token()
+
+CREW_START,CREW_END='[BCI Crew]','[/BCI Crew]'
+CREW_BLOCK=re.compile(r'\[BCI Crew\][^<>]*\[/BCI Crew\]',re.I)
+
+def merged_crew_body(body,names):
+    mode=str(body.get('contentType','text')).lower()
+    existing=str(body.get('content',''))
+    names=[re.sub(r'[\x00-\x1f\x7f]',' ',str(n)).strip().replace('[','(').replace(']',')')[:120]
+           for n in names][:30]
+    label='Crew: '+(', '.join(filter(None,names)) or 'Unassigned')
+    block=f'{CREW_START} {html.escape(label) if mode=="html" else label} {CREW_END}'
+    found=list(CREW_BLOCK.finditer(existing))
+    if len(found)>1 or not found and (CREW_START.lower() in existing.lower() or CREW_END.lower() in existing.lower()):
+        raise SyncError('The generated crew line was reformatted. Restore or remove that line before updating crew.')
+    if found:
+        updated=existing[:found[0].start()]+block+existing[found[0].end():]
+    elif mode=='html':
+        close=re.search(r'</body\s*>',existing,re.I)
+        at=close.start() if close else len(existing)
+        updated=existing[:at]+'<p>'+block+'</p>'+existing[at:]
+    else:
+        updated=existing+('\n\n' if existing else '')+block
+    if len(updated)>60000:
+        raise SyncError('The Outlook event body is too long to add the crew line safely.')
+    return {'contentType':'HTML' if mode=='html' else 'Text','content':updated}
+
 
 class Graph(OAuth):
     ambiguous_create_hold = True
@@ -220,6 +250,36 @@ class Graph(OAuth):
             payload['showAs']='busy'
         self.api('PATCH',self.base+'/events/'+part(expected.id),json=payload,headers=headers)
 
+    def mailbox_has(self,key):
+        self.check()
+        mailbox=self.base.rsplit('/calendars/',1)[0]
+        response=self.api('GET',mailbox+'/events/'+part(key),accepted=(200,404,410),
+                          params={'$select':'id'},headers=self.pref)
+        return response.status_code==200
+
+    def update_dispatch(self,expected,value,names):
+        fields=self.fields+',body'
+        path=self.base+'/events/'+part(expected.id)
+        raw=self.json(self.api('GET',path,params={'$select':fields},headers=self.pref))
+        current=self.parse(raw)
+        require_same(expected,current)
+        version=current.version
+        if not version.startswith(('W/"','"')):
+            raise SyncError('Outlook did not provide a version tag. No event body was overwritten.')
+        data=self.payload(value)
+        if names is not None:
+            data['body']=merged_crew_body(raw.get('body') or {},names)
+        self.api('PATCH',path,json=data,headers={**self.pref,'If-Match':version})
+
+    def delete(self,expected):
+        current=self.get(expected.id)
+        require_same(expected,current)
+        if not current.version.startswith(('W/"','"')):
+            raise SyncError('Outlook did not provide a version tag. No deletion performed.')
+        self.api('DELETE',self.base+'/events/'+part(expected.id),accepted=(204,),headers={**self.pref,'If-Match':current.version})
+        return self.get(expected.id) is None
+
+
 class Google(OAuth):
     origin = 'https://www.googleapis.com'
 
@@ -304,6 +364,16 @@ class Google(OAuth):
             payload['transparency']='opaque'
         self.api('PATCH',self.base+'/'+part(expected.id),headers={'If-Match':current.version},
                  params={'sendUpdates':'none'},json=payload)
+
+    def delete(self,expected):
+        current=self.get(expected.id)
+        require_same(expected,current)
+        if not current.version:
+            raise SyncError('Google did not provide an event version. No deletion performed.')
+        self.api('DELETE',self.base+'/'+part(expected.id),accepted=(204,),params={'sendUpdates':'none'},
+                 headers={'If-Match':current.version})
+        return self.get(expected.id) is None
+
 
 def require_same(expected,current):
     if not current or current.value is None or current.value!=expected.value or current.version!=expected.version or current.blocks_time!=expected.blocks_time:
@@ -438,5 +508,14 @@ class CalDAV(HTTP):
         self.fill(event,value,busy_only=busy_only)
         self.call('PUT',expected.id,accepted=(200,201,204),data=cal.to_ical(),
                   headers={'If-Match':current.version,'Content-Type':'text/calendar; charset=utf-8'})
+
+    def delete(self,expected):
+        current=self.get(expected.id)
+        require_same(expected,current)
+        if not current.version or current.version.startswith('W/'):
+            raise SyncError('CalDAV did not provide a strong version tag. No deletion performed.')
+        self.call('DELETE',expected.id,accepted=(200,204),headers={'If-Match':current.version})
+        return self.get(expected.id) is None
+
 
 PROVIDERS={'outlook':Graph,'google':Google,'caldav':CalDAV}

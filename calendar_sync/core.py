@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from .providers import PROVIDERS, SyncError, require_same
 from . import connections, history
+from .bci import BCI
 
 UTC=timezone.utc
 SCHEMA="""
@@ -95,6 +96,8 @@ def digest(x):
 
 def identity(c):
     k=c['kind']
+    if k=='bci':
+        return digest([k,c['origin'],c['calendar_id']])
     if k=='outlook':
         return digest([k,c['tenant_id'].lower(),c['mailbox'].lower(),c['calendar_id']])
     if k=='google':
@@ -112,7 +115,7 @@ def file_configuration():
             raise ValueError
         ids=set()
         for key,c in result.items():
-            if not KEY.fullmatch(key) or not isinstance(c,dict) or c.get('kind') not in PROVIDERS:
+            if not KEY.fullmatch(key) or not isinstance(c,dict) or c.get('kind') not in (*PROVIDERS,'bci'):
                 raise ValueError
             if any(str(field).startswith('_') for field in c):
                 raise ValueError
@@ -122,7 +125,7 @@ def file_configuration():
             ids.add(fp)
             fields={'outlook':('tenant_id','mailbox','calendar_id','client_id','secret_env'),
                     'google':('calendar_id','client_id','secret_env','refresh_token_env'),
-                    'caldav':('url','username','password_env')}[c['kind']]
+                    'caldav':('url','username','password_env'),'bci':('origin','calendar_id','secret_env')}[c['kind']]
             if any(not isinstance(c.get(k),str) or not c[k].strip() for k in fields):
                 raise ValueError
         return result
@@ -151,7 +154,7 @@ def configuration(c=None):
 
 def provider_for(key,public):
     if not public.get('_managed'):
-        return PROVIDERS[public['kind']](public)
+        return (BCI if public['kind']=='bci' else PROVIDERS[public['kind']])(public)
     with db() as c:
         row=c.execute('select * from connections where key=?',(key,)).fetchone()
     if not row:
@@ -165,7 +168,7 @@ def provider_for(key,public):
     if profile['kind']=='caldav':
         connections.verify_caldav_host(profile['url'])
     secrets=connections.open_secret(db_path(),profile,row['sealed'])
-    return PROVIDERS[profile['kind']]({**profile,'_credentials':secrets})
+    return (BCI if profile['kind']=='bci' else PROVIDERS[profile['kind']])({**profile,'_credentials':secrets})
 
 def in_pair(c,key):
     return bool(c.execute('select 1 from pairs where a=? or b=? or c=?',(key,key,key)).fetchone())
@@ -227,8 +230,8 @@ def db():
     c=sqlite3.connect(path,timeout=10)
     c.row_factory=sqlite3.Row
     try:
-        from . import groups
-        c.executescript(SCHEMA+history.SCHEMA+groups.SCHEMA)
+        from . import groups, bci_group
+        c.executescript(SCHEMA+history.SCHEMA+groups.SCHEMA+bci_group.SCHEMA)
         migrate_rules(c)
         with c:
             yield c
@@ -260,6 +263,12 @@ def create_pair(a,b,config,form=None,*,third=''):
     names=[a,b]+([third] if third else [])
     if len(set(names))!=len(names) or any(n not in config for n in names):
         raise SyncError('Select different configured calendars for each slot.')
+    kinds=[config[n]['kind'] for n in names]
+    if 'bci' in kinds:
+        if len(kinds)!=3 or kinds[0]!='outlook' or kinds[2]!='bci' or kinds[1]=='bci':
+            raise SyncError('For BCI Ops, choose Outlook dispatch first, visibility calendar second, and BCI Ops third.')
+        from . import bci_group
+        bci_group.validate(rule,form)
     ids=[identity(config[n]) for n in names]
     if len(set(ids))!=len(ids):
         raise SyncError('Selections refer to the same calendar.')
@@ -536,12 +545,19 @@ def save_link(c,p,s,x,y,stamp,copy_side,busy_only):
     c.execute('delete from pending where pair=? and side=? and source=?',(p,s,x.id))
     c.commit()
 
-def run(pair_id,*,apply=False,expected=None,auto=False):
+def run(pair_id,*,apply=False,expected=None,auto=False,bci_choices=None,bci_deletes=()):
     with exclusive(),db() as c:
         pair=get_pair(c,pair_id)
         if auto and not pair['auto']:
             return None
         if pair['c']:
+            config=configuration()
+            if config.get(pair['c'],{}).get('kind')=='bci':
+                from . import bci_group
+                if not bci_group.check_layout({s:config.get(pair[s],{}) for s in 'abc' if pair[s] in config}):
+                    raise SyncError('The BCI calendar group no longer has its required dispatch and visibility calendars.')
+                return bci_group.run(c,pair,clients(pair,config),apply=apply,expected=expected,auto=auto,
+                                     choices=bci_choices,delete_review=bci_deletes)
             from . import groups
             return groups.run(c,pair,apply=apply,expected=expected,auto=auto)
         run_id=history.begin(c,pair_id,pair['sync_mode'],auto) if apply else None

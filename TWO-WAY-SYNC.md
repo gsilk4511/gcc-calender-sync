@@ -2,6 +2,8 @@
 
 The original `/api/weeks` endpoint, widget exports and `X-Bridge-Key` stay unchanged. The new `/sync/` operator dashboard is separate and opt-in. It can combine two or three **configured, writable** calendar connections from Outlook/Microsoft 365, Google Calendar, and HTTPS CalDAV, including two calendars on the same platform. An ICS subscription is read-only and cannot be a two-way endpoint. Helcim’s existing feed is not a sync endpoint.
 
+For the opt-in BCI Ops dispatch workflow, see [BCI Ops dispatch pilot](BCI-DISPATCH.md). This uses a dedicated Outlook calendar and a Busy-only third calendar.
+
 ## Deploy a pilot
 
 1. Extract this folder beside your existing deployment and back up your Compose and private `.env`. Keep your existing base Compose variant, network, ports, and bridge environment values. If you prefer file-based connections, copy `calendars.example.json` to `sync-config/calendars.json`. Keep only the two pilot connections you are setting up; add more when needed. Configuration contains calendar identifiers and **names of credential environment variables**, never the credential values.

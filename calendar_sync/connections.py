@@ -13,9 +13,10 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from .providers import SyncError
 
-KINDS={'outlook':'Outlook / Microsoft 365','google':'Google Calendar','caldav':'CalDAV'}
+KINDS={'outlook':'Outlook / Microsoft 365','google':'Google Calendar','caldav':'CalDAV','bci':'BCI Ops (private)'}
 # (name, visible label, hint, initial value)
 FIELDS={
+ 'bci':(('calendar_id','BCI calendar connection ID','Must match the ID in the BCI Ops deployment. The server address is set by your Portainer administrator.',''),),
  'outlook':(
     ('tenant_id','Directory (tenant) ID','The Microsoft Entra tenant GUID.',''),
     ('client_id','Application (client) ID','The Entra app with access to this mailbox.',''),
@@ -32,6 +33,7 @@ FIELDS={
     ('timezone','Calendar time zone','IANA time zone used for floating event times.','America/New_York')),
 }
 SECRETS={
+ 'bci':(('token','BCI service token','Use the original token, not its SHA-256 digest.'),),
  'outlook':(('client_secret','Client secret value','Use the secret value, not the secret ID.'),),
  'google':(('client_secret','OAuth client secret','Use the secret for the OAuth client above.'),
            ('refresh_token','OAuth refresh token','Use offline consent for the account with calendar access.')),
@@ -82,6 +84,11 @@ def public_profile(kind,form):
     c={'kind':kind,'label':bounded(form,'label',80)}
     for key,*unused in FIELDS[kind]:
         c[key]=bounded(form,key,253 if key in ('tenant_id','client_id','mailbox','windows_timezone','timezone','username') else 2048)
+    if kind=='bci':
+        from .bci import approved_origin, IDENTITY
+        if not IDENTITY.fullmatch(c['calendar_id']):
+            raise SyncError('Use the configured BCI calendar connection ID.')
+        c['origin']=approved_origin()
     if kind=='outlook':
         if not GUID.fullmatch(c['tenant_id']) or not GUID.fullmatch(c['client_id']):
             raise SyncError('Use the directory and application GUIDs from Entra.')
